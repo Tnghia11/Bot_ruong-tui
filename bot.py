@@ -214,8 +214,14 @@ def save_state():
 def check_token(token):
     try:
         r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
-        return bool(r.json().get("ok"))
-    except Exception:
+        data = r.json()
+        if not data.get("ok"):
+            log.error("getMe rejected: token=...%s status=%s body=%s", token[-6:], r.status_code, r.text[:200])
+            return False
+        log.info("getMe ok: @%s", (data.get("result") or {}).get("username"))
+        return True
+    except Exception as exc:
+        log.error("getMe network error token=...%s: %r", token[-6:], exc)
         return False
 
 
@@ -949,6 +955,30 @@ async def validate_token(app):
         raise SystemExit("TOKEN Telegram không hợp lệ")
 
 
+async def scan_existing(app):
+    try:
+        ups = await app.bot.get_updates(
+            limit=100,
+            timeout=0,
+            allowed_updates=["message", "my_chat_member"],
+        )
+    except Exception as exc:
+        log.debug("scan_existing: %s", exc)
+        return
+    for u in ups:
+        ch = u.effective_chat
+        if not ch:
+            continue
+        if ch.type in ("group", "supergroup") or (ch.type == "private" and not _chat["id"]):
+            if _chat["id"] != ch.id:
+                _chat["id"] = ch.id
+                _chat["started"] = False
+                save_chat_id()
+                log.info("scan chat %s (%s)", ch.id, ch.title or ch.type)
+    if _chat["id"]:
+        await send_startup(app)
+
+
 async def on_error(update, context):
     log.error("handler error: %s", context.error)
 
@@ -961,12 +991,12 @@ async def post_init(app):
         "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs chat=%s",
         MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, _chat["id"] or "chưa có",
     )
+    await scan_existing(app)
     spawn(discovery_loop(app))
     spawn(scheduler_loop(app))
     spawn(flush_loop(app))
     spawn(status_loop(app))
     spawn(state_loop(app))
-    await send_startup(app)
     if not _chat["id"]:
         log.info("Chưa có nhóm. Gửi /start trong nhóm để bot nhận nhóm.")
 
