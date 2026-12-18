@@ -65,13 +65,10 @@ def env_float(name, default):
         return default
 
 
-TOKEN_CANDIDATES = [
-    os.getenv("TELEGRAM_BOT_TOKEN", ""),
-    "9069490408:AAFVAGRbe7UafMgPRFceC08aZUIl47F9hQk",
-    "9069490408:AAFVAGRbe7UafMgPRFceC08aZUII47F9hQk",
-    "9069490408:AAFc9144mkKqG3Kpwll0p52AGqaZzFmfISc",
-    "9069490408:AAEueX5d-2ddNUe38RLsEUARKPMX0ySKRkA",
-]
+TOKEN = (
+    os.getenv("TELEGRAM_BOT_TOKEN")
+    or "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
+)
 ENV_CHAT = env_int("TELEGRAM_CHAT_ID", 0)
 MAX_ROOMS = env_int("MAX_ROOMS", 25)
 PROBE = env_float("PROBE_SECONDS", 45)
@@ -216,7 +213,10 @@ def check_token(token):
         r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
         data = r.json()
         if not data.get("ok"):
-            log.error("getMe rejected: token=...%s status=%s body=%s", token[-6:], r.status_code, r.text[:200])
+            log.error(
+                "getMe rejected: token=...%s status=%s body=%s",
+                token[-6:], r.status_code, r.text[:200],
+            )
             return False
         log.info("getMe ok: @%s", (data.get("result") or {}).get("username"))
         return True
@@ -226,19 +226,11 @@ def check_token(token):
 
 
 async def resolve_token():
-    seen = set()
-    cands = []
-    for token in TOKEN_CANDIDATES:
-        token = (token or "").strip()
-        if token and token not in seen:
-            seen.add(token)
-            cands.append(token)
     while True:
-        for token in cands:
-            ok = await asyncio.to_thread(check_token, token)
-            if ok:
-                log.info("token ok ...%s", token[-6:])
-                return token
+        ok = await asyncio.to_thread(check_token, TOKEN)
+        if ok:
+            log.info("token ok ...%s", TOKEN[-6:])
+            return TOKEN
         log.error("no valid telegram token, retry in 30s")
         await asyncio.sleep(30)
 
@@ -762,9 +754,7 @@ async def discovery_loop(app):
         except Exception:
             log.exception("discovery lỗi")
         if time.time() - last_success > 900:
-            log.error("discovery chết 15 phút, thoát để nền tảng dựng lại")
-            save_state()
-            os._exit(1)
+            log.warning("discovery không có kết quả 15 phút")
         await asyncio.sleep(DISCOVERY_INTERVAL + random.randint(0, 10))
 
 
@@ -955,30 +945,6 @@ async def validate_token(app):
         raise SystemExit("TOKEN Telegram không hợp lệ")
 
 
-async def scan_existing(app):
-    try:
-        ups = await app.bot.get_updates(
-            limit=100,
-            timeout=0,
-            allowed_updates=["message", "my_chat_member"],
-        )
-    except Exception as exc:
-        log.debug("scan_existing: %s", exc)
-        return
-    for u in ups:
-        ch = u.effective_chat
-        if not ch:
-            continue
-        if ch.type in ("group", "supergroup") or (ch.type == "private" and not _chat["id"]):
-            if _chat["id"] != ch.id:
-                _chat["id"] = ch.id
-                _chat["started"] = False
-                save_chat_id()
-                log.info("scan chat %s (%s)", ch.id, ch.title or ch.type)
-    if _chat["id"]:
-        await send_startup(app)
-
-
 async def on_error(update, context):
     log.error("handler error: %s", context.error)
 
@@ -991,14 +957,13 @@ async def post_init(app):
         "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs chat=%s",
         MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, _chat["id"] or "chưa có",
     )
-    await scan_existing(app)
     spawn(discovery_loop(app))
     spawn(scheduler_loop(app))
     spawn(flush_loop(app))
     spawn(status_loop(app))
     spawn(state_loop(app))
     if not _chat["id"]:
-        log.info("Chưa có nhóm. Gửi /start trong nhóm để bot nhận nhóm.")
+        log.info("Chưa có nhóm. Gõ /start trong nhóm để bot nhận nhóm.")
 
 
 async def post_shutdown(app):
