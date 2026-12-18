@@ -65,19 +65,16 @@ def env_float(name, default):
         return default
 
 
-TOKEN = (
-    os.getenv("TELEGRAM_BOT_TOKEN")
-    or "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
-)
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
 ENV_CHAT = env_int("TELEGRAM_CHAT_ID", 0)
 MAX_ROOMS = env_int("MAX_ROOMS", 25)
 PROBE = env_float("PROBE_SECONDS", 45)
 LIFETIME = env_float("ROOM_LIFETIME", 600)
 DISCOVERY_INTERVAL = env_int("DISCOVERY_INTERVAL", 30)
 BATCH_SECONDS = env_float("BATCH_SECONDS", 6)
-MAX_VIEWERS = env_int("MAX_VIEWERS", 80)
-MIN_RATIO = env_float("MIN_RATIO", 1.2)
-MIN_DIAMONDS = env_int("MIN_DIAMONDS", 1)
+DEFAULT_MAX_VIEWERS = env_int("MAX_VIEWERS", 80)
+DEFAULT_MIN_RATIO = env_float("MIN_RATIO", 1.2)
+DEFAULT_MIN_DIAMONDS = env_int("MIN_DIAMONDS", 1)
 DEFAULT_OPEN = env_int("DEFAULT_OPEN_SECONDS", 900)
 COUNTDOWN_TICK = env_float("COUNTDOWN_TICK", 1.0)
 URGENT_SECONDS = env_int("URGENT_SECONDS", 60)
@@ -99,7 +96,9 @@ _lock = asyncio.Lock()
 _tg_lock = asyncio.Lock()
 _last_tg = 0.0
 _running = True
-_override_viewers = MAX_VIEWERS
+_max_viewers = DEFAULT_MAX_VIEWERS
+_min_ratio = DEFAULT_MIN_RATIO
+_min_diamonds = DEFAULT_MIN_DIAMONDS
 _chat = {"id": ENV_CHAT, "started": False}
 
 REGIONS = ["", "vn", "us", "id", "ph", "th", "my", "br", "mx", "tr"]
@@ -109,6 +108,26 @@ UA_POOL = [
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36",
 ]
 _local = threading.local()
+
+HELP_TEXT = (
+    "📖 <b>HƯỚNG DẪN LỆNH BOT</b>\n\n"
+    "🔹 <b>Cơ bản</b>\n"
+    "/start — nhận nhóm + bật bot\n"
+    "/help — bảng lệnh này\n"
+    "/test — bot gửi 1 tin kiểm tra\n"
+    "/status — tình trạng bot đầy đủ\n\n"
+    "🔹 <b>Xem dữ liệu</b>\n"
+    "/live — phòng LIVE đang bám (ít viewer lên đầu)\n"
+    "/top — rương đang theo dõi + đếm ngược\n\n"
+    "🔹 <b>Bật / tắt gửi link</b>\n"
+    "/stop — tạm dừng gửi link (vẫn quét)\n"
+    "/resume — bật lại gửi link\n\n"
+    "🔹 <b>Bộ lọc</b>\n"
+    "/filters — xem ngưỡng hiện tại\n"
+    "/setviewer 30 — viewer tối đa\n"
+    "/setratio 1.5 — ratio tối thiểu\n"
+    "/setxu 10 — xu tối thiểu\n"
+)
 
 
 def spawn(coro):
@@ -213,10 +232,7 @@ def check_token(token):
         r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
         data = r.json()
         if not data.get("ok"):
-            log.error(
-                "getMe rejected: token=...%s status=%s body=%s",
-                token[-6:], r.status_code, r.text[:200],
-            )
+            log.error("getMe rejected: token=...%s status=%s body=%s", token[-6:], r.status_code, r.text[:200])
             return False
         log.info("getMe ok: @%s", (data.get("result") or {}).get("username"))
         return True
@@ -225,14 +241,13 @@ def check_token(token):
         return False
 
 
-async def resolve_token():
+def resolve_token_sync():
     while True:
-        ok = await asyncio.to_thread(check_token, TOKEN)
-        if ok:
+        if check_token(TOKEN):
             log.info("token ok ...%s", TOKEN[-6:])
             return TOKEN
         log.error("no valid telegram token, retry in 30s")
-        await asyncio.sleep(30)
+        time.sleep(30)
 
 
 def get_session():
@@ -403,11 +418,7 @@ async def monitor_room(username, on_event, probe, lifetime):
     conn_task = asyncio.create_task(client.connect())
     found_task = asyncio.create_task(found.wait())
     try:
-        done, _ = await asyncio.wait(
-            {found_task, conn_task},
-            timeout=probe,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        done, _ = await asyncio.wait({found_task, conn_task}, timeout=probe, return_when=asyncio.FIRST_COMPLETED)
         if found_task in done:
             pass
         elif conn_task in done:
@@ -621,10 +632,9 @@ async def send_startup(app):
     text = (
         "🟢 <b>Box rương/túi đã online</b>\n"
         f"⏱️ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"⚡ Tick: <b>{COUNTDOWN_TICK:.1f}s</b> · 🔥 dưới <b>{URGENT_SECONDS}s</b> · cảnh báo <b>{'/'.join(str(x) for x in ALERT_AT)}s</b>\n"
-        f"🎛️ max_rooms={MAX_ROOMS} · probe={PROBE:.0f}s · lifetime={LIFETIME:.0f}s\n"
-        f"📊 lọc: viewer≤{_override_viewers}, ratio≥{MIN_RATIO}, xu≥{MIN_DIAMONDS}\n"
-        "Lệnh: /status · /live · /stop · /resume · /set <viewer>"
+        f"🎛️ Phòng: <b>{MAX_ROOMS}</b> · tick <b>{COUNTDOWN_TICK:.1f}s</b> · 🔥 <b>{URGENT_SECONDS}s</b>\n"
+        f"📊 Lọc: viewer≤<b>{_max_viewers}</b> · ratio≥<b>{_min_ratio}</b> · xu≥<b>{_min_diamonds}</b>\n"
+        "Gõ /help để xem toàn bộ lệnh."
     )
     try:
         await tg_send(app.bot, _chat["id"], text)
@@ -646,9 +656,9 @@ async def flush_loop(app):
                 item for item in pending
                 if _running
                 and (latest_viewers(item["username"], item["viewers"]) < 0
-                     or latest_viewers(item["username"], item["viewers"]) <= _override_viewers)
-                and item["ratio"] >= MIN_RATIO
-                and item["diamonds"] >= MIN_DIAMONDS
+                     or latest_viewers(item["username"], item["viewers"]) <= _max_viewers)
+                and item["ratio"] >= _min_ratio
+                and item["diamonds"] >= _min_diamonds
                 and (now - item["opens_at"]) < timedelta(minutes=15)
             ]
             pending.clear()
@@ -681,10 +691,7 @@ async def status_loop(app):
         await asyncio.sleep(COUNTDOWN_TICK)
         if not tracked:
             continue
-        keys = sorted(
-            tracked.keys(),
-            key=lambda k: tracked[k]["item"]["opens_at"],
-        )
+        keys = sorted(tracked.keys(), key=lambda k: tracked[k]["item"]["opens_at"])
         for key in keys:
             info = tracked.get(key)
             if not info:
@@ -702,13 +709,7 @@ async def status_loop(app):
             if not expired and text == info.get("last_text"):
                 continue
             try:
-                ok = await tg_edit(
-                    app.bot,
-                    info["chat_id"],
-                    info["message_id"],
-                    text,
-                    kb(item),
-                )
+                ok = await tg_edit(app.bot, info["chat_id"], info["message_id"], text, kb(item))
                 if ok:
                     info["last_text"] = text
                     info["last_edit"] = time.time()
@@ -836,7 +837,7 @@ async def capture_chat(update: Update, context):
             await tg_send(
                 context.bot,
                 chat.id,
-                f"✅ Đã nhận nhóm này (chat_id: <code>{chat.id}</code>). Bot sẽ gửi link rương/túi vào đây.",
+                f"✅ Đã nhận nhóm này (chat_id: <code>{chat.id}</code>). Gõ /help để xem lệnh.",
             )
         except Exception:
             pass
@@ -846,9 +847,25 @@ async def capture_chat(update: Update, context):
 async def cmd_start(update, context):
     await capture_chat(update, context)
     await update.message.reply_text(
-        "🟢 Bot rương/túi đang chạy.\n"
-        "Lệnh: /status · /live · /stop · /resume · /set <viewer>\n"
-        f"Ngưỡng: viewer≤{_override_viewers}, ratio≥{MIN_RATIO}, xu≥{MIN_DIAMONDS}"
+        "🟢 <b>Bot rương/túi TikTok đang chạy</b>\n\n"
+        f"👥 Viewer tối đa: <b>{_max_viewers}</b>\n"
+        f"⚖️ Ratio tối thiểu: <b>{_min_ratio}</b>\n"
+        f"💎 Xu tối thiểu: <b>{_min_diamonds}</b>\n"
+        f"▶️ Gửi link: <b>{'BẬT' if _running else 'TẮT'}</b>\n\n"
+        "Gõ /help để xem toàn bộ lệnh.",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_help(update, context):
+    await capture_chat(update, context)
+    await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
+
+
+async def cmd_test(update, context):
+    await capture_chat(update, context)
+    await update.message.reply_text(
+        f"✅ Bot hoạt động bình thường.\n⏱️ {datetime.now().strftime('%H:%M:%S')}"
     )
 
 
@@ -859,13 +876,13 @@ async def cmd_status(update, context):
         t = len(tracked)
     online = sum(1 for st in rooms.values() if st.get("online"))
     await update.message.reply_text(
-        f"📊 <b>Trạng thái</b>\n"
+        f"📊 <b>TRẠNG THÁI BOT</b>\n\n"
         f"🆔 Nhóm: <code>{_chat['id'] or 'chưa có'}</code>\n"
         f"🎛️ Đang bám: <b>{a}</b>/{MAX_ROOMS} · LIVE: <b>{online}</b>\n"
         f"📥 Hàng đợi: <b>{q}</b>\n"
         f"🎁 Đã bắt: <b>{s}</b> · Đang theo dõi: <b>{t}</b>\n"
         f"⚡ Tick: <b>{COUNTDOWN_TICK:.1f}s</b> · 🔥 dưới <b>{URGENT_SECONDS}s</b>\n"
-        f"📈 Ngưỡng: viewer≤<b>{_override_viewers}</b>, ratio≥<b>{MIN_RATIO}</b>, xu≥<b>{MIN_DIAMONDS}</b>\n"
+        f"📈 Lọc: viewer≤<b>{_max_viewers}</b> · ratio≥<b>{_min_ratio}</b> · xu≥<b>{_min_diamonds}</b>\n"
         f"▶️ Gửi link: <b>{'BẬT' if _running else 'TẮT'}</b>",
         parse_mode="HTML",
     )
@@ -873,44 +890,96 @@ async def cmd_status(update, context):
 
 async def cmd_live(update, context):
     await capture_chat(update, context)
-    live_rooms = [
-        (st.get("viewers", -1), u)
-        for u, st in rooms.items()
-        if st.get("online")
-    ]
+    live_rooms = [(st.get("viewers", -1), u) for u, st in rooms.items() if st.get("online")]
     live_rooms.sort(key=lambda x: (x[0] < 0, x[0]))
     if not live_rooms:
-        await update.message.reply_text("Chưa có phòng LIVE nào đang kết nối.")
+        await update.message.reply_text("📡 Chưa có phòng LIVE nào đang kết nối.")
         return
-    lines = ["📡 <b>Phòng LIVE đang theo dõi</b>"]
+    lines = ["📡 <b>PHÒNG LIVE ĐANG BÁM</b>", "— ít viewer nhất lên đầu —", ""]
     for viewers, u in live_rooms[:15]:
-        lines.append(f"• <b>@{html.escape(u)}</b> — viewer: <b>{viewers if viewers >= 0 else '?'}</b>")
+        lines.append(f"• <b>@{html.escape(u)}</b> — 👥 <b>{viewers if viewers >= 0 else '?'}</b>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_top(update, context):
+    await capture_chat(update, context)
+    if not tracked:
+        await update.message.reply_text("🎁 Chưa có rương nào đang theo dõi.")
+        return
+    rows = sorted(tracked.values(), key=lambda x: x["item"]["opens_at"])[:10]
+    lines = ["🎁 <b>RƯƠNG ĐANG THEO DÕI</b>", ""]
+    for info in rows:
+        item = info["item"]
+        emoji, cd = countdown_text(item["opens_at"])
+        u = html.escape(item["username"])
+        v = latest_viewers(item["username"], item["viewers"])
+        lines.append(
+            f"{emoji} <b>@{u}</b> — 👥 <b>{v if v >= 0 else '?'}</b> · 💎 <b>{item['diamonds']}</b> · {cd}"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_filters(update, context):
+    await capture_chat(update, context)
+    await update.message.reply_text(
+        "🎚️ <b>BỘ LỌC HIỆN TẠI</b>\n\n"
+        f"👥 Viewer tối đa: <b>{_max_viewers}</b>\n"
+        f"⚖️ Ratio tối thiểu: <b>{_min_ratio}</b>\n"
+        f"💎 Xu tối thiểu: <b>{_min_diamonds}</b>\n\n"
+        "Đổi bằng: /setviewer 30 · /setratio 1.5 · /setxu 10",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_stop(update, context):
     global _running
     _running = False
-    await update.message.reply_text("⏸️ Đã tạm dừng gửi link.")
+    await update.message.reply_text("⏸️ Đã TẮT gửi link. Bot vẫn quét phòng. Bật lại: /resume")
 
 
 async def cmd_resume(update, context):
     global _running
     _running = True
-    await update.message.reply_text("▶️ Đã bật lại gửi link.")
+    await update.message.reply_text("▶️ Đã BẬT gửi link.")
 
 
-async def cmd_set(update, context):
-    global _override_viewers
+async def cmd_setviewer(update, context):
+    global _max_viewers
     try:
         val = int(context.args[0])
         if val < 1 or val > 10000:
             raise ValueError
     except (IndexError, ValueError):
-        await update.message.reply_text("Dùng: /set 30")
+        await update.message.reply_text("Dùng: /setviewer 30")
         return
-    _override_viewers = val
-    await update.message.reply_text(f"✅ Ngưỡng viewer mới: ≤ {val}")
+    _max_viewers = val
+    await update.message.reply_text(f"✅ Viewer tối đa: ≤ {val}")
+
+
+async def cmd_setratio(update, context):
+    global _min_ratio
+    try:
+        val = float(context.args[0])
+        if val < 0 or val > 100:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("Dùng: /setratio 1.5")
+        return
+    _min_ratio = val
+    await update.message.reply_text(f"✅ Ratio tối thiểu: ≥ {val}")
+
+
+async def cmd_setxu(update, context):
+    global _min_diamonds
+    try:
+        val = int(context.args[0])
+        if val < 0 or val > 100000:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("Dùng: /setxu 10")
+        return
+    _min_diamonds = val
+    await update.message.reply_text(f"✅ Xu tối thiểu: ≥ {val}")
 
 
 async def cb_refresh(update, context):
@@ -923,13 +992,7 @@ async def cb_refresh(update, context):
         return
     item = info["item"]
     try:
-        await tg_edit(
-            context.bot,
-            info["chat_id"],
-            info["message_id"],
-            fmt(item),
-            kb(item),
-        )
+        await tg_edit(context.bot, info["chat_id"], info["message_id"], fmt(item), kb(item))
         info["last_text"] = fmt(item)
         info["last_edit"] = time.time()
     except Exception:
@@ -972,7 +1035,12 @@ async def post_shutdown(app):
 
 
 def main():
-    token = asyncio.run(resolve_token())
+    token = resolve_token_sync()
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    except Exception:
+        pass
     app = (
         Application.builder()
         .token(token)
@@ -982,11 +1050,17 @@ def main():
     )
     app.add_handler(ChatMemberHandler(capture_chat, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("live", cmd_live))
+    app.add_handler(CommandHandler("top", cmd_top))
+    app.add_handler(CommandHandler("filters", cmd_filters))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CommandHandler("set", cmd_set))
+    app.add_handler(CommandHandler("setviewer", cmd_setviewer))
+    app.add_handler(CommandHandler("setratio", cmd_setratio))
+    app.add_handler(CommandHandler("setxu", cmd_setxu))
     app.add_handler(CallbackQueryHandler(cb_refresh, pattern=r"^refresh:"))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, capture_chat), group=-1)
     app.add_error_handler(on_error)
