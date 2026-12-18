@@ -29,6 +29,13 @@ from TikTokLive import TikTokLiveClient
 from TikTokLive.events import ConnectEvent, EnvelopeEvent, RoomUserSeqEvent
 
 try:
+    from curl_cffi import requests as cffi_requests
+    _HAS_CFFI = True
+except Exception:
+    cffi_requests = None
+    _HAS_CFFI = False
+
+try:
     from TikTokLive.client.errors import TikTokLiveError, UserOfflineError
 except Exception:
     class TikTokLiveError(Exception):
@@ -100,7 +107,9 @@ _lock = asyncio.Lock()
 _tg_lock = asyncio.Lock()
 _last_tg = 0.0
 _running = True
+_discovery_wake = asyncio.Event()
 _chat = {"id": ENV_CHAT, "started": False}
+_last_discovery_stats = {}
 _logged_sources_once = False
 
 REGIONS = [
@@ -113,7 +122,12 @@ UA_POOL = [
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
 ]
+IMPERSONATE_POOL = [
+    "chrome124", "chrome120", "chrome116", "chrome110", "chrome101",
+    "safari17_0", "safari15_5", "edge101", "firefox133",
+]
 _local = threading.local()
+_cffi_logged = False
 
 
 def spawn(coro):
@@ -248,10 +262,29 @@ def resolve_token_sync():
         time.sleep(30)
 
 
+def _make_cffi_session():
+    global _cffi_logged
+    if not _HAS_CFFI:
+        return None
+    for imp in IMPERSONATE_POOL:
+        try:
+            s = cffi_requests.Session(impersonate=imp)
+            if not _cffi_logged:
+                _cffi_logged = True
+                log.info("cffi session OK with impersonate=%s", imp)
+            return s
+        except Exception as exc:
+            if not _cffi_logged:
+                log.debug("cffi impersonate=%s failed: %r", imp, exc)
+    return None
+
+
 def get_session():
     session = getattr(_local, "session", None)
     if session is None:
-        session = requests.Session()
+        session = _make_cffi_session()
+        if session is None:
+            session = requests.Session()
         session.headers.update({
             "User-Agent": random.choice(UA_POOL),
             "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
@@ -269,9 +302,15 @@ def parse_names(text):
     names = set()
     for m in re.finditer(r"tiktok\.com/@([A-Za-z0-9._]{2,24})/live", text):
         names.add(m.group(1))
+    for m in re.finditer(r'@([A-Za-z0-9._]{2,24})/live', text):
+        names.add(m.group(1))
     for m in re.finditer(r'"uniqueId"\s*:\s*"([A-Za-z0-9._]{2,24})"', text):
         names.add(m.group(1))
+    for m in re.finditer(r'"unique_id"\s*:\s*"([A-Za-z0-9._]{2,24})"', text):
+        names.add(m.group(1))
     for m in re.finditer(r'href="/@([A-Za-z0-9._]{2,24})/live', text):
+        names.add(m.group(1))
+    for m in re.finditer(r'data-username="([A-Za-z0-9._]{2,24})"', text):
         names.add(m.group(1))
     for m in re.finditer(r'https?://www\.tiktok\.com/@([A-Za-z0-9._]{2,24})', text):
         names.add(m.group(1))
@@ -305,6 +344,9 @@ async def fetch_tiktok_tag_live():
         "https://www.tiktok.com/tag/live",
         "https://www.tiktok.com/discover/live",
         "https://www.tiktok.com/live",
+        "https://www.tiktok.com/explore",
+        "https://www.tiktok.com/foryou",
+        "https://www.tiktok.com/search/live?q=live",
     ]
 
     async def _one(url):
@@ -321,9 +363,11 @@ async def fetch_tiktok_tag_live():
 
     results = await asyncio.gather(*[_one(u) for u in urls])
     pool = set()
-    for names, _ in results:
+    statuses = []
+    for names, st in results:
         pool |= names
-    return pool
+        statuses.append(st)
+    return pool, statuses
 
 
 def fetch_livemira_free():
@@ -331,19 +375,24 @@ def fetch_livemira_free():
     headers = {"User-Agent": random.choice(UA_POOL), "Accept-Language": "vi,en;q=0.8"}
     urls = [
         "https://dichvu321.com/live/",
+        "https://dichvu321.com/live/?lang=vi",
+        "https://dichvu321.com/live/?lang=en",
+        "https://dichvu321.com/live/?lang=es",
         "https://dichvumxh.net/live/",
         "https://dichvumxh.net/",
         "https://dichvu321.com/",
     ]
     pool = set()
+    statuses = []
     for url in urls:
         try:
             r = session.get(url, headers=headers, timeout=12)
+            statuses.append(r.status_code)
             if r.status_code == 200:
                 pool |= parse_names(r.text)
-        except Exception:
-            pass
-    return pool
+        except Exception as exc:
+            statuses.append(f"err:{type(exc).__name__}")
+    return pool, statuses
 
 
 def _candidates_from_json(obj, out):
@@ -367,58 +416,69 @@ def fetch_livestream_api():
         "Accept": "application/json, text/plain, */*",
     }
     pool = set()
+    statuses = []
+    base = "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&device_type=web&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=en-US&browser_platform=Win32&browser_name=Mozilla&browser_online=true&tz_name=Asia/Ho_Chi_Minh&count=100&offset=0"
     urls = [
-        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0",
-        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=VN",
-        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=US",
-        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=ID",
+        base,
+        base + "&region=VN&priority_region=VN",
+        base + "&region=US&priority_region=US",
+        base + "&region=ID&priority_region=ID",
+        "https://www.tiktok.com/api/recommend/item_list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=30",
     ]
     for url in urls:
         try:
             r = session.get(url, headers=headers, timeout=12)
+            statuses.append(r.status_code)
             if r.status_code == 200:
                 try:
                     data = r.json()
                     _candidates_from_json(data, pool)
                 except Exception:
                     pool |= parse_names(r.text)
-        except Exception:
-            pass
-    return pool
+        except Exception as exc:
+            statuses.append(f"err:{type(exc).__name__}")
+    return pool, statuses
 
 
-async def discover_batch(limit=600):
-    global _logged_sources_once
+async def discover_batch(limit=600, with_stats=False):
+    global _logged_sources_once, _last_discovery_stats
 
     async def one_region(region):
         return await asyncio.to_thread(fetch_region, region)
 
     region_results = await asyncio.gather(*[one_region(r) for r in REGIONS])
-    tag_pool, api_pool, lm_pool = await asyncio.gather(
-        fetch_tiktok_tag_live(),
-        asyncio.to_thread(fetch_livestream_api),
-        asyncio.to_thread(fetch_livemira_free),
-    )
+    tag_pool, tag_statuses = await fetch_tiktok_tag_live()
+    api_pool, api_statuses = await asyncio.to_thread(fetch_livestream_api)
+    lm_pool, lm_statuses = await asyncio.to_thread(fetch_livemira_free)
 
-    if not _logged_sources_once:
-        _logged_sources_once = True
-        total_regions = 0
-        for i, (names, status) in enumerate(region_results):
-            log.info("region %s: %d (status=%s)", REGIONS[i] or "global", len(names), status)
-            total_regions += len(names)
-        log.info("tag/discover: %d | api: %d | livemira: %d | regions: %d",
-                 len(tag_pool), len(api_pool), len(lm_pool), total_regions)
-
+    stats = {
+        "regions": {},
+        "tag": {"names": len(tag_pool), "status": tag_statuses},
+        "api": {"names": len(api_pool), "status": api_statuses},
+        "livemira": {"names": len(lm_pool), "status": lm_statuses},
+        "cffi": _HAS_CFFI,
+    }
     pool = set()
-    for names, _ in region_results:
+    for i, (names, st) in enumerate(region_results):
+        label = REGIONS[i] or "global"
+        stats["regions"][label] = {"names": len(names), "status": st}
         pool |= names
     pool |= tag_pool
     pool |= api_pool
     pool |= lm_pool
+    stats["total"] = len(pool)
+
+    _last_discovery_stats = stats
+    if not _logged_sources_once:
+        _logged_sources_once = True
+        log.info("discovery stats: %s", json.dumps(stats, ensure_ascii=False))
 
     names = list(pool)
     random.shuffle(names)
-    return names[:limit]
+    names = names[:limit]
+    if with_stats:
+        return names, stats
+    return names
 
 
 def set_room(username, online, viewers):
@@ -728,7 +788,9 @@ async def send_startup(app):
         "🟢 <b>Bot rương/túi đã online</b>\n"
         f"⏱️ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"⚡ <b>{MAX_ROOMS}</b> phòng song song · discovery <b>{DISCOVERY_INTERVAL}s</b> · gửi tối đa <b>{TOP_PER_BATCH}</b> link mỗi <b>{BATCH_SECONDS:.0f}s</b>\n"
-        f"🎯 Ưu tiên: viewer thấp nhất · 🔥 fast-path viewer≤<b>{FAST_VIEWER}</b> + xu≥<b>{FAST_DIAMONDS}</b>\n\n"
+        f"🎯 Ưu tiên: viewer thấp nhất · 🔥 fast-path viewer≤<b>{FAST_VIEWER}</b> + xu≥<b>{FAST_DIAMONDS}</b>\n"
+        f"🧬 TLS: <b>{'cffi Chrome' if _HAS_CFFI else 'requests'}</b>\n"
+        f"▶️ Trạng thái: <b>{'ĐANG CHẠY' if _running else 'ĐÃ DỪNG'}</b>\n\n"
         "Lệnh: /status · /scan · /top · /stop · /resume"
     )
     try:
@@ -741,7 +803,7 @@ async def send_startup(app):
 async def fast_loop(app):
     while True:
         await asyncio.sleep(1.0)
-        if not _chat["id"]:
+        if not _running or not _chat["id"]:
             continue
         async with _lock:
             if not fast_pending:
@@ -769,7 +831,7 @@ async def fast_loop(app):
 async def flush_loop(app):
     while True:
         await asyncio.sleep(BATCH_SECONDS)
-        if not _chat["id"]:
+        if not _running or not _chat["id"]:
             continue
         async with _lock:
             if not pending:
@@ -777,9 +839,8 @@ async def flush_loop(app):
             now = datetime.now()
             filtered = [
                 item for item in pending
-                if _running
-                and (latest_viewers(item["username"], item["viewers"]) < 0
-                     or latest_viewers(item["username"], item["viewers"]) <= MAX_VIEWERS)
+                if (latest_viewers(item["username"], item["viewers"]) < 0
+                    or latest_viewers(item["username"], item["viewers"]) <= MAX_VIEWERS)
                 and item["ratio"] >= MIN_RATIO
                 and item["diamonds"] >= MIN_DIAMONDS
                 and (now - item["opens_at"]) < timedelta(minutes=15)
@@ -862,13 +923,20 @@ async def status_loop(app):
 async def discovery_loop(app):
     last_success = time.time()
     while True:
+        if not _running:
+            try:
+                await asyncio.wait_for(_discovery_wake.wait(), timeout=3)
+                _discovery_wake.clear()
+            except asyncio.TimeoutError:
+                pass
+            continue
         try:
             names = await discover_batch(limit=600)
             if names:
                 last_success = time.time()
                 log.info("discovery: %d candidates", len(names))
             else:
-                log.warning("discovery: 0 candidates")
+                log.warning("discovery: 0 candidates | stats=%s", json.dumps(_last_discovery_stats, ensure_ascii=False))
             async with _lock:
                 hot = sorted(room_hits.items(), key=lambda x: -x[1])
                 for h_user, _ in hot[:30]:
@@ -886,13 +954,20 @@ async def discovery_loop(app):
             log.exception("discovery lỗi")
         if time.time() - last_success > 600:
             log.warning("discovery 10 phút không có kết quả")
-        await asyncio.sleep(DISCOVERY_INTERVAL + random.randint(0, 3))
+        try:
+            await asyncio.wait_for(_discovery_wake.wait(), timeout=DISCOVERY_INTERVAL + random.randint(0, 3))
+            _discovery_wake.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 async def worker_runner(username):
     try:
         reason = await monitor_room(username, on_event, probe=PROBE, lifetime=LIFETIME)
         log.info("[%s] done: %s", username, reason)
+    except asyncio.CancelledError:
+        log.info("[%s] cancelled", username)
+        raise
     except Exception:
         log.exception("[%s] worker crash", username)
     finally:
@@ -903,6 +978,9 @@ async def worker_runner(username):
 
 async def scheduler_loop(app):
     while True:
+        if not _running:
+            await asyncio.sleep(1.5)
+            continue
         started = 0
         async with _lock:
             while len(active) < MAX_ROOMS and candidates and started < 8:
@@ -977,18 +1055,45 @@ async def capture_chat(update: Update, context):
     await send_startup(context.application)
 
 
+async def _stop_everything():
+    global _running
+    _running = False
+    async with _lock:
+        to_cancel = list(active.values())
+        active.clear()
+        queued.clear()
+        candidates.clear()
+        pending.clear()
+        fast_pending.clear()
+        tracked.clear()
+        rooms.clear()
+        room_hits.clear()
+    for task in to_cancel:
+        task.cancel()
+    await asyncio.gather(*to_cancel, return_exceptions=True)
+
+
+def _wake_discovery():
+    _discovery_wake.set()
+
+
 async def cmd_start(update, context):
+    global _running
     await capture_chat(update, context)
+    _running = True
+    _wake_discovery()
     await update.message.reply_text(
         "🟢 <b>Bot rương/túi TikTok</b>\n\n"
+        f"▶️ Đang chạy — tự động quét liên tục + gửi link.\n"
         f"⚡ {MAX_ROOMS} phòng song song · discovery {DISCOVERY_INTERVAL}s\n"
-        f"🎯 Ưu tiên viewer thấp nhất + xu cao · fast-path viewer≤{FAST_VIEWER}\n\n"
+        f"🎯 Ưu tiên viewer thấp nhất + xu cao · fast-path viewer≤{FAST_VIEWER}\n"
+        f"🧬 TLS: {'cffi Chrome' if _HAS_CFFI else 'requests'}\n\n"
         "Lệnh:\n"
         "/status — trạng thái bot\n"
-        "/scan — quét ngay\n"
+        "/scan — quét ngay lập tức\n"
         "/top — rương đang theo dõi\n"
-        "/stop — tắt gửi link\n"
-        "/resume — bật lại",
+        "/stop — DỪNG hoàn toàn\n"
+        "/resume — CHẠY LẠI",
         parse_mode="HTML",
     )
 
@@ -1005,30 +1110,44 @@ async def cmd_status(update, context):
     online = sum(1 for st in rooms.values() if st.get("online"))
     await update.message.reply_text(
         f"📊 <b>TRẠNG THÁI</b>\n\n"
+        f"▶️ Hoạt động: <b>{'ĐANG CHẠY' if _running else 'ĐÃ DỪNG'}</b>\n"
         f"🎛️ Đang bám: <b>{a}</b>/{MAX_ROOMS} · LIVE: <b>{online}</b>\n"
         f"📥 Hàng đợi: <b>{q}</b>\n"
         f"🎁 Đã bắt: <b>{s}</b> · Đang theo dõi: <b>{t}</b>\n"
         f"⚡ Chờ gửi: <b>{p}</b> · Fast-path: <b>{fp}</b>\n"
-        f"📈 Lọc: viewer≤<b>{MAX_VIEWERS}</b> · ratio≥<b>{MIN_RATIO}</b> · xu≥<b>{MIN_DIAMONDS}</b>\n"
-        f"▶️ Gửi link: <b>{'BẬT' if _running else 'TẮT'}</b>",
+        f"📈 Lọc: viewer≤<b>{MAX_VIEWERS}</b> · ratio≥<b>{MIN_RATIO}</b> · xu≥<b>{MIN_DIAMONDS}</b>",
         parse_mode="HTML",
     )
 
 
 async def cmd_scan(update, context):
+    global _running
     await capture_chat(update, context)
+    _running = True
+    _wake_discovery()
     msg = await update.message.reply_text("🔍 Đang quét đa nguồn...")
     try:
-        names = await discover_batch(limit=400)
+        names, stats = await discover_batch(limit=400, with_stats=True)
     except Exception as exc:
         await msg.edit_text(f"❌ Discovery lỗi: {exc}")
         return
     if not names:
-        await msg.edit_text(
-            "❌ <b>Không tìm thấy phòng LIVE nào.</b>\n"
-            "→ TikTok + nguồn phụ trả 0. IP hiện tại bị chặn.",
-            parse_mode="HTML",
-        )
+        reg_summary = []
+        for label, info in stats.get("regions", {}).items():
+            if info.get("names", 0) > 0:
+                reg_summary.append(f"{label}:{info['names']}")
+        lines = [
+            "❌ <b>Không tìm thấy phòng LIVE nào.</b>",
+            "",
+            f"🧬 TLS: <b>{'cffi Chrome' if stats.get('cffi') else 'requests'}</b>",
+            f"🌍 Region có data: {', '.join(reg_summary) if reg_summary else 'không có'}",
+            f"🏷️ Tag/discover: <b>{stats['tag']['names']}</b> phòng · status={stats['tag']['status']}",
+            f"📡 API live/list: <b>{stats['api']['names']}</b> phòng · status={stats['api']['status']}",
+            f"🎁 Livemira/dichvumxh: <b>{stats['livemira']['names']}</b> phòng · status={stats['livemira']['status']}",
+            "",
+            "→ Nếu tất cả status là 403: IP Render bị chặn hoàn toàn. Cần đổi nền tảng hoặc proxy.",
+        ]
+        await msg.edit_text("\n".join(lines), parse_mode="HTML")
         return
     async with _lock:
         added = 0
@@ -1038,7 +1157,8 @@ async def cmd_scan(update, context):
                 queued.add(n)
                 added += 1
     await msg.edit_text(
-        f"✅ Tìm thấy <b>{len(names)}</b> phòng, thêm <b>{added}</b> vào hàng đợi.\n"
+        f"✅ <b>Đang chạy</b> — tìm thấy <b>{len(names)}</b> phòng, thêm <b>{added}</b> vào hàng đợi.\n"
+        f"🤖 Tự động quét + gửi link. Dừng bằng /stop.\n"
         f"Ví dụ: {html.escape(', '.join(names[:5]))}",
         parse_mode="HTML",
     )
@@ -1063,15 +1183,27 @@ async def cmd_top(update, context):
 
 
 async def cmd_stop(update, context):
-    global _running
-    _running = False
-    await update.message.reply_text("⏸️ Đã TẮT gửi link. Bật lại: /resume")
+    await capture_chat(update, context)
+    await _stop_everything()
+    await update.message.reply_text(
+        "⏹️ <b>ĐÃ DỪNG HOÀN TOÀN</b>\n"
+        "→ Discovery tắt · worker cancel · hàng đợi xoá sạch · không gửi link nữa.\n"
+        "Bật lại bằng /resume hoặc /start.",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_resume(update, context):
     global _running
+    await capture_chat(update, context)
     _running = True
-    await update.message.reply_text("▶️ Đã BẬT gửi link.")
+    _wake_discovery()
+    await update.message.reply_text(
+        "▶️ <b>ĐANG CHẠY LẠI</b>\n"
+        "→ Discovery quét ngay · worker bám phòng · tự động gửi link.\n"
+        "Dừng bằng /stop.",
+        parse_mode="HTML",
+    )
 
 
 async def cb_refresh(update, context):
@@ -1109,8 +1241,8 @@ async def post_init(app):
     load_chat_id()
     await validate_token(app)
     log.info(
-        "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs fast=%d chat=%s",
-        MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, FAST_VIEWER, _chat["id"] or "chưa có",
+        "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs fast=%d cffi=%s chat=%s",
+        MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, FAST_VIEWER, _HAS_CFFI, _chat["id"] or "chưa có",
     )
     spawn(discovery_loop(app))
     spawn(scheduler_loop(app))
