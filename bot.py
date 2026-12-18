@@ -44,10 +44,8 @@ except Exception:
     pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("telegram").setLevel(logging.WARNING)
-logging.getLogger("TikTokLive").setLevel(logging.WARNING)
-logging.getLogger("websockets").setLevel(logging.WARNING)
+for noisy in ("httpx", "telegram", "TikTokLive", "websockets"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("ruongxu")
 
 
@@ -67,18 +65,22 @@ def env_float(name, default):
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
 ENV_CHAT = env_int("TELEGRAM_CHAT_ID", 0)
-MAX_ROOMS = env_int("MAX_ROOMS", 25)
-PROBE = env_float("PROBE_SECONDS", 45)
-LIFETIME = env_float("ROOM_LIFETIME", 600)
-DISCOVERY_INTERVAL = env_int("DISCOVERY_INTERVAL", 30)
-BATCH_SECONDS = env_float("BATCH_SECONDS", 6)
-DEFAULT_MAX_VIEWERS = env_int("MAX_VIEWERS", 80)
-DEFAULT_MIN_RATIO = env_float("MIN_RATIO", 1.2)
-DEFAULT_MIN_DIAMONDS = env_int("MIN_DIAMONDS", 1)
+MAX_ROOMS = env_int("MAX_ROOMS", 100)
+PROBE = env_float("PROBE_SECONDS", 30)
+LIFETIME = env_float("ROOM_LIFETIME", 900)
+DISCOVERY_INTERVAL = env_int("DISCOVERY_INTERVAL", 12)
+BATCH_SECONDS = env_float("BATCH_SECONDS", 3)
+TOP_PER_BATCH = env_int("TOP_PER_BATCH", 5)
+MAX_VIEWERS = env_int("MAX_VIEWERS", 120)
+MIN_RATIO = env_float("MIN_RATIO", 1.0)
+MIN_DIAMONDS = env_int("MIN_DIAMONDS", 1)
 DEFAULT_OPEN = env_int("DEFAULT_OPEN_SECONDS", 900)
 COUNTDOWN_TICK = env_float("COUNTDOWN_TICK", 1.0)
 URGENT_SECONDS = env_int("URGENT_SECONDS", 60)
 ALERT_AT = [30, 15, 5]
+FAST_VIEWER = env_int("FAST_VIEWER", 10)
+FAST_DIAMONDS = env_int("FAST_DIAMONDS", 10)
+RETRY_COOLDOWN = env_int("RETRY_COOLDOWN", 30)
 STATE_DIR = Path(os.getenv("STATE_DIR", "data"))
 STATE_FILE = STATE_DIR / "seen.json"
 CHAT_FILE = STATE_DIR / "chat_id.txt"
@@ -89,51 +91,47 @@ active = {}
 last_attempt = {}
 seen_envelopes = set()
 pending = []
+fast_pending = []
 tracked = {}
 rooms = {}
+room_hits = {}
 _bg_tasks = set()
 _lock = asyncio.Lock()
 _tg_lock = asyncio.Lock()
 _last_tg = 0.0
 _running = True
-_max_viewers = DEFAULT_MAX_VIEWERS
-_min_ratio = DEFAULT_MIN_RATIO
-_min_diamonds = DEFAULT_MIN_DIAMONDS
 _chat = {"id": ENV_CHAT, "started": False}
+_logged_sources_once = False
 
-REGIONS = ["", "vn", "us", "id", "ph", "th", "my", "br", "mx", "tr"]
+REGIONS = [
+    "", "vn", "us", "id", "ph", "th", "my", "br", "mx", "tr",
+    "kr", "jp", "tw", "hk", "sg", "kh", "la", "mm", "in", "ar",
+]
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
 ]
 _local = threading.local()
-
-HELP_TEXT = (
-    "📖 <b>HƯỚNG DẪN LỆNH BOT</b>\n\n"
-    "🔹 <b>Cơ bản</b>\n"
-    "/start — nhận nhóm + bật bot\n"
-    "/help — bảng lệnh này\n"
-    "/test — bot gửi 1 tin kiểm tra\n"
-    "/status — tình trạng bot đầy đủ\n\n"
-    "🔹 <b>Xem dữ liệu</b>\n"
-    "/live — phòng LIVE đang bám (ít viewer lên đầu)\n"
-    "/top — rương đang theo dõi + đếm ngược\n\n"
-    "🔹 <b>Bật / tắt gửi link</b>\n"
-    "/stop — tạm dừng gửi link (vẫn quét)\n"
-    "/resume — bật lại gửi link\n\n"
-    "🔹 <b>Bộ lọc</b>\n"
-    "/filters — xem ngưỡng hiện tại\n"
-    "/setviewer 30 — viewer tối đa\n"
-    "/setratio 1.5 — ratio tối thiểu\n"
-    "/setxu 10 — xu tối thiểu\n"
-)
 
 
 def spawn(coro):
     task = asyncio.create_task(coro)
     _bg_tasks.add(task)
-    task.add_done_callback(_bg_tasks.discard)
+
+    def _done(t):
+        _bg_tasks.discard(t)
+        if t.cancelled():
+            return
+        try:
+            exc = t.exception()
+        except Exception:
+            exc = None
+        if exc:
+            log.error("bg task crashed: %r", exc)
+
+    task.add_done_callback(_done)
     return task
 
 
@@ -221,7 +219,7 @@ def save_state():
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"seen": list(seen_envelopes)[-3000:]}), encoding="utf-8")
+        tmp.write_text(json.dumps({"seen": list(seen_envelopes)[-5000:]}), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
     except Exception:
         log.exception("save_state")
@@ -257,6 +255,7 @@ def get_session():
         session.headers.update({
             "User-Agent": random.choice(UA_POOL),
             "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         })
         try:
             session.get("https://www.tiktok.com/", timeout=10)
@@ -274,7 +273,9 @@ def parse_names(text):
         names.add(m.group(1))
     for m in re.finditer(r'href="/@([A-Za-z0-9._]{2,24})/live', text):
         names.add(m.group(1))
-    return names
+    for m in re.finditer(r'https?://www\.tiktok\.com/@([A-Za-z0-9._]{2,24})', text):
+        names.add(m.group(1))
+    return {n for n in names if 2 <= len(n) <= 24}
 
 
 def fetch_region(region):
@@ -282,9 +283,9 @@ def fetch_region(region):
     url = "https://www.tiktok.com/live" + (f"?region={region}" if region else "")
     headers = {"User-Agent": random.choice(UA_POOL), "Referer": "https://www.tiktok.com/"}
     try:
-        r = session.get(url, headers=headers, timeout=15)
+        r = session.get(url, headers=headers, timeout=12)
         if r.status_code != 200:
-            return set()
+            return set(), r.status_code
         names = parse_names(r.text)
         try:
             soup = BeautifulSoup(r.text, "html.parser")
@@ -293,54 +294,128 @@ def fetch_region(region):
                     names |= parse_names(script.string)
         except Exception:
             pass
-        return names
-    except Exception:
-        return set()
+        return names, r.status_code
+    except Exception as exc:
+        return set(), f"err:{type(exc).__name__}"
+
+
+async def fetch_tiktok_tag_live():
+    urls = [
+        "https://www.tiktok.com/tag/livestream",
+        "https://www.tiktok.com/tag/live",
+        "https://www.tiktok.com/discover/live",
+        "https://www.tiktok.com/live",
+    ]
+
+    async def _one(url):
+        def _run():
+            session = get_session()
+            try:
+                r = session.get(url, headers={"User-Agent": random.choice(UA_POOL)}, timeout=12)
+                if r.status_code != 200:
+                    return set(), r.status_code
+                return parse_names(r.text), r.status_code
+            except Exception as exc:
+                return set(), f"err:{type(exc).__name__}"
+        return await asyncio.to_thread(_run)
+
+    results = await asyncio.gather(*[_one(u) for u in urls])
+    pool = set()
+    for names, _ in results:
+        pool |= names
+    return pool
 
 
 def fetch_livemira_free():
     session = get_session()
     headers = {"User-Agent": random.choice(UA_POOL), "Accept-Language": "vi,en;q=0.8"}
-    try:
-        r = session.get("https://dichvu321.com/live/", headers=headers, timeout=15)
-        if r.status_code != 200:
-            return set()
-        return parse_names(r.text)
-    except Exception:
-        return set()
-
-
-def load_seed_file():
-    names = set()
-    path = Path("usernames.txt")
-    if path.exists():
+    urls = [
+        "https://dichvu321.com/live/",
+        "https://dichvumxh.net/live/",
+        "https://dichvumxh.net/",
+        "https://dichvu321.com/",
+    ]
+    pool = set()
+    for url in urls:
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    names.add(line.lstrip("@"))
+            r = session.get(url, headers=headers, timeout=12)
+            if r.status_code == 200:
+                pool |= parse_names(r.text)
         except Exception:
             pass
-    seed = os.getenv("SEED_USERS", "")
-    if seed:
-        for user in seed.split(","):
-            user = user.strip().lstrip("@")
-            if user:
-                names.add(user)
-    return names
+    return pool
 
 
-async def discover_batch(limit=300):
-    async def one(region):
+def _candidates_from_json(obj, out):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("uniqueId", "unique_id", "username") and isinstance(v, str):
+                if re.fullmatch(r"[A-Za-z0-9._]{2,24}", v):
+                    out.add(v)
+            else:
+                _candidates_from_json(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _candidates_from_json(item, out)
+
+
+def fetch_livestream_api():
+    session = get_session()
+    headers = {
+        "User-Agent": random.choice(UA_POOL),
+        "Referer": "https://www.tiktok.com/live",
+        "Accept": "application/json, text/plain, */*",
+    }
+    pool = set()
+    urls = [
+        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0",
+        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=VN",
+        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=US",
+        "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=100&offset=0&region=ID",
+    ]
+    for url in urls:
+        try:
+            r = session.get(url, headers=headers, timeout=12)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    _candidates_from_json(data, pool)
+                except Exception:
+                    pool |= parse_names(r.text)
+        except Exception:
+            pass
+    return pool
+
+
+async def discover_batch(limit=600):
+    global _logged_sources_once
+
+    async def one_region(region):
         return await asyncio.to_thread(fetch_region, region)
 
-    results = await asyncio.gather(*[one(r) for r in REGIONS])
+    region_results = await asyncio.gather(*[one_region(r) for r in REGIONS])
+    tag_pool, api_pool, lm_pool = await asyncio.gather(
+        fetch_tiktok_tag_live(),
+        asyncio.to_thread(fetch_livestream_api),
+        asyncio.to_thread(fetch_livemira_free),
+    )
+
+    if not _logged_sources_once:
+        _logged_sources_once = True
+        total_regions = 0
+        for i, (names, status) in enumerate(region_results):
+            log.info("region %s: %d (status=%s)", REGIONS[i] or "global", len(names), status)
+            total_regions += len(names)
+        log.info("tag/discover: %d | api: %d | livemira: %d | regions: %d",
+                 len(tag_pool), len(api_pool), len(lm_pool), total_regions)
+
     pool = set()
-    for result in results:
-        pool |= result
-    if not pool:
-        pool = await asyncio.to_thread(fetch_livemira_free)
-    pool |= load_seed_file()
+    for names, _ in region_results:
+        pool |= names
+    pool |= tag_pool
+    pool |= api_pool
+    pool |= lm_pool
+
     names = list(pool)
     random.shuffle(names)
     return names[:limit]
@@ -400,6 +475,7 @@ async def monitor_room(username, on_event, probe, lifetime):
             eid = hashlib.md5(raw.encode()).hexdigest()
         v = viewers["n"] if viewers["n"] >= 0 else room_viewers(client)
         set_room(username, True, v)
+        room_hits[username] = room_hits.get(username, 0) + 1
         item = {
             "username": username,
             "viewers": v,
@@ -428,6 +504,7 @@ async def monitor_room(username, on_event, probe, lifetime):
             if isinstance(exc, UserOfflineError):
                 return "offline"
             if exc:
+                log.debug("[%s] connect error: %r", username, exc)
                 return "error"
             try:
                 await asyncio.wait_for(found.wait(), timeout=probe)
@@ -475,7 +552,7 @@ def room_live_text(username):
     if st.get("online"):
         return "🟢 Đang LIVE"
     if st.get("viewers", -1) >= 0:
-        return "🟡 Đã rời kết nối (số liệu gần nhất)"
+        return "🟡 Đã rời kết nối"
     return "⚪ Chưa xác định"
 
 
@@ -607,11 +684,15 @@ async def on_event(item):
         if key in seen_envelopes:
             return
         seen_envelopes.add(key)
-        if len(seen_envelopes) > 5000:
+        if len(seen_envelopes) > 10000:
             seen_envelopes.clear()
-        pending.append(item)
-        if len(pending) > 500:
-            pending[:] = pending[-500:]
+        v = latest_viewers(item["username"], item["viewers"])
+        if v >= 0 and v <= FAST_VIEWER and item["diamonds"] >= FAST_DIAMONDS:
+            fast_pending.append(item)
+        else:
+            pending.append(item)
+            if len(pending) > 500:
+                pending[:] = pending[-500:]
     log.info(
         "[%s] rương | v=%s d=%s p=%s r=%s opens=%s left=%ss",
         item["username"], item["viewers"], item["diamonds"], item["people"],
@@ -622,25 +703,67 @@ async def on_event(item):
 
 def sort_key(item):
     v = latest_viewers(item["username"], item["viewers"])
-    known = v >= 0
-    return (0 if known else 1, v if known else 10**9, -item["diamonds"], -item["ratio"])
+    if v < 0:
+        rank = 5
+    elif v == 0:
+        rank = 0
+    elif v <= 5:
+        rank = 1
+    elif v <= 15:
+        rank = 2
+    elif v <= 40:
+        rank = 3
+    elif v <= 80:
+        rank = 4
+    else:
+        rank = 5
+    hits = room_hits.get(item["username"], 0)
+    return (rank, v if v >= 0 else 10**9, -hits, -item["diamonds"], -item["ratio"])
 
 
 async def send_startup(app):
     if not _chat["id"] or _chat["started"]:
         return
     text = (
-        "🟢 <b>Box rương/túi đã online</b>\n"
+        "🟢 <b>Bot rương/túi đã online</b>\n"
         f"⏱️ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"🎛️ Phòng: <b>{MAX_ROOMS}</b> · tick <b>{COUNTDOWN_TICK:.1f}s</b> · 🔥 <b>{URGENT_SECONDS}s</b>\n"
-        f"📊 Lọc: viewer≤<b>{_max_viewers}</b> · ratio≥<b>{_min_ratio}</b> · xu≥<b>{_min_diamonds}</b>\n"
-        "Gõ /help để xem toàn bộ lệnh."
+        f"⚡ <b>{MAX_ROOMS}</b> phòng song song · discovery <b>{DISCOVERY_INTERVAL}s</b> · gửi tối đa <b>{TOP_PER_BATCH}</b> link mỗi <b>{BATCH_SECONDS:.0f}s</b>\n"
+        f"🎯 Ưu tiên: viewer thấp nhất · 🔥 fast-path viewer≤<b>{FAST_VIEWER}</b> + xu≥<b>{FAST_DIAMONDS}</b>\n\n"
+        "Lệnh: /status · /scan · /top · /stop · /resume"
     )
     try:
         await tg_send(app.bot, _chat["id"], text)
         _chat["started"] = True
     except Exception:
         log.exception("startup ping failed")
+
+
+async def fast_loop(app):
+    while True:
+        await asyncio.sleep(1.0)
+        if not _chat["id"]:
+            continue
+        async with _lock:
+            if not fast_pending:
+                continue
+            fast_pending.sort(key=sort_key)
+            top = fast_pending[:3]
+            fast_pending.clear()
+        for item in top:
+            try:
+                msg = await tg_send(app.bot, _chat["id"], fmt(item), kb(item))
+                key = item["eid_key"]
+                tracked[key] = {
+                    "chat_id": _chat["id"],
+                    "message_id": msg.message_id,
+                    "item": item,
+                    "last_text": fmt(item),
+                    "last_edit": 0.0,
+                    "alerts_sent": set(),
+                    "created": time.time(),
+                }
+            except Exception:
+                log.exception("fast send failed")
 
 
 async def flush_loop(app):
@@ -656,16 +779,16 @@ async def flush_loop(app):
                 item for item in pending
                 if _running
                 and (latest_viewers(item["username"], item["viewers"]) < 0
-                     or latest_viewers(item["username"], item["viewers"]) <= _max_viewers)
-                and item["ratio"] >= _min_ratio
-                and item["diamonds"] >= _min_diamonds
+                     or latest_viewers(item["username"], item["viewers"]) <= MAX_VIEWERS)
+                and item["ratio"] >= MIN_RATIO
+                and item["diamonds"] >= MIN_DIAMONDS
                 and (now - item["opens_at"]) < timedelta(minutes=15)
             ]
             pending.clear()
             if not filtered:
                 continue
             filtered.sort(key=sort_key)
-            top = filtered[:3]
+            top = filtered[:TOP_PER_BATCH]
         for item in top:
             try:
                 msg = await tg_send(app.bot, _chat["id"], fmt(item), kb(item))
@@ -740,23 +863,30 @@ async def discovery_loop(app):
     last_success = time.time()
     while True:
         try:
-            names = await discover_batch(limit=300)
+            names = await discover_batch(limit=600)
             if names:
                 last_success = time.time()
-            log.info("discovery: %d candidates", len(names))
+                log.info("discovery: %d candidates", len(names))
+            else:
+                log.warning("discovery: 0 candidates")
             async with _lock:
+                hot = sorted(room_hits.items(), key=lambda x: -x[1])
+                for h_user, _ in hot[:30]:
+                    if h_user not in queued and h_user not in active:
+                        candidates.append(h_user)
+                        queued.add(h_user)
                 for name in names:
                     if name not in queued and name not in active:
                         candidates.append(name)
                         queued.add(name)
-                while len(candidates) > 500:
+                while len(candidates) > 1000:
                     old = candidates.popleft()
                     queued.discard(old)
         except Exception:
             log.exception("discovery lỗi")
-        if time.time() - last_success > 900:
-            log.warning("discovery không có kết quả 15 phút")
-        await asyncio.sleep(DISCOVERY_INTERVAL + random.randint(0, 10))
+        if time.time() - last_success > 600:
+            log.warning("discovery 10 phút không có kết quả")
+        await asyncio.sleep(DISCOVERY_INTERVAL + random.randint(0, 3))
 
 
 async def worker_runner(username):
@@ -773,23 +903,22 @@ async def worker_runner(username):
 
 async def scheduler_loop(app):
     while True:
-        started_one = False
+        started = 0
         async with _lock:
-            while len(active) < MAX_ROOMS and candidates:
+            while len(active) < MAX_ROOMS and candidates and started < 8:
                 username = candidates.popleft()
                 queued.discard(username)
                 if username in active:
                     continue
-                if time.time() - last_attempt.get(username, 0) < 60:
+                if time.time() - last_attempt.get(username, 0) < RETRY_COOLDOWN:
                     continue
                 last_attempt[username] = time.time()
-                if len(last_attempt) > 5000:
-                    for old in list(last_attempt.keys())[:1000]:
+                if len(last_attempt) > 10000:
+                    for old in list(last_attempt.keys())[:2000]:
                         last_attempt.pop(old, None)
                 active[username] = asyncio.create_task(worker_runner(username))
-                started_one = True
-                break
-        await asyncio.sleep(2 if started_one else 1)
+                started += 1
+        await asyncio.sleep(0.5 if started else 1.5)
 
 
 async def state_loop(app):
@@ -800,6 +929,9 @@ async def state_loop(app):
         for username in list(rooms.keys()):
             if now - rooms[username].get("updated", 0) > 3600:
                 rooms.pop(username, None)
+        for username in list(room_hits.keys()):
+            if username not in rooms:
+                room_hits.pop(username, None)
 
 
 async def capture_chat(update: Update, context):
@@ -837,7 +969,8 @@ async def capture_chat(update: Update, context):
             await tg_send(
                 context.bot,
                 chat.id,
-                f"✅ Đã nhận nhóm này (chat_id: <code>{chat.id}</code>). Gõ /help để xem lệnh.",
+                f"✅ Đã nhận nhóm (chat_id: <code>{chat.id}</code>).\n"
+                "Lệnh: /status · /scan · /top · /stop · /resume",
             )
         except Exception:
             pass
@@ -847,58 +980,68 @@ async def capture_chat(update: Update, context):
 async def cmd_start(update, context):
     await capture_chat(update, context)
     await update.message.reply_text(
-        "🟢 <b>Bot rương/túi TikTok đang chạy</b>\n\n"
-        f"👥 Viewer tối đa: <b>{_max_viewers}</b>\n"
-        f"⚖️ Ratio tối thiểu: <b>{_min_ratio}</b>\n"
-        f"💎 Xu tối thiểu: <b>{_min_diamonds}</b>\n"
-        f"▶️ Gửi link: <b>{'BẬT' if _running else 'TẮT'}</b>\n\n"
-        "Gõ /help để xem toàn bộ lệnh.",
+        "🟢 <b>Bot rương/túi TikTok</b>\n\n"
+        f"⚡ {MAX_ROOMS} phòng song song · discovery {DISCOVERY_INTERVAL}s\n"
+        f"🎯 Ưu tiên viewer thấp nhất + xu cao · fast-path viewer≤{FAST_VIEWER}\n\n"
+        "Lệnh:\n"
+        "/status — trạng thái bot\n"
+        "/scan — quét ngay\n"
+        "/top — rương đang theo dõi\n"
+        "/stop — tắt gửi link\n"
+        "/resume — bật lại",
         parse_mode="HTML",
-    )
-
-
-async def cmd_help(update, context):
-    await capture_chat(update, context)
-    await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
-
-
-async def cmd_test(update, context):
-    await capture_chat(update, context)
-    await update.message.reply_text(
-        f"✅ Bot hoạt động bình thường.\n⏱️ {datetime.now().strftime('%H:%M:%S')}"
     )
 
 
 async def cmd_status(update, context):
     await capture_chat(update, context)
     async with _lock:
-        a, q, s = len(active), len(candidates), len(seen_envelopes)
+        a = len(active)
+        q = len(candidates)
+        s = len(seen_envelopes)
         t = len(tracked)
+        fp = len(fast_pending)
+        p = len(pending)
     online = sum(1 for st in rooms.values() if st.get("online"))
     await update.message.reply_text(
-        f"📊 <b>TRẠNG THÁI BOT</b>\n\n"
-        f"🆔 Nhóm: <code>{_chat['id'] or 'chưa có'}</code>\n"
+        f"📊 <b>TRẠNG THÁI</b>\n\n"
         f"🎛️ Đang bám: <b>{a}</b>/{MAX_ROOMS} · LIVE: <b>{online}</b>\n"
         f"📥 Hàng đợi: <b>{q}</b>\n"
         f"🎁 Đã bắt: <b>{s}</b> · Đang theo dõi: <b>{t}</b>\n"
-        f"⚡ Tick: <b>{COUNTDOWN_TICK:.1f}s</b> · 🔥 dưới <b>{URGENT_SECONDS}s</b>\n"
-        f"📈 Lọc: viewer≤<b>{_max_viewers}</b> · ratio≥<b>{_min_ratio}</b> · xu≥<b>{_min_diamonds}</b>\n"
+        f"⚡ Chờ gửi: <b>{p}</b> · Fast-path: <b>{fp}</b>\n"
+        f"📈 Lọc: viewer≤<b>{MAX_VIEWERS}</b> · ratio≥<b>{MIN_RATIO}</b> · xu≥<b>{MIN_DIAMONDS}</b>\n"
         f"▶️ Gửi link: <b>{'BẬT' if _running else 'TẮT'}</b>",
         parse_mode="HTML",
     )
 
 
-async def cmd_live(update, context):
+async def cmd_scan(update, context):
     await capture_chat(update, context)
-    live_rooms = [(st.get("viewers", -1), u) for u, st in rooms.items() if st.get("online")]
-    live_rooms.sort(key=lambda x: (x[0] < 0, x[0]))
-    if not live_rooms:
-        await update.message.reply_text("📡 Chưa có phòng LIVE nào đang kết nối.")
+    msg = await update.message.reply_text("🔍 Đang quét đa nguồn...")
+    try:
+        names = await discover_batch(limit=400)
+    except Exception as exc:
+        await msg.edit_text(f"❌ Discovery lỗi: {exc}")
         return
-    lines = ["📡 <b>PHÒNG LIVE ĐANG BÁM</b>", "— ít viewer nhất lên đầu —", ""]
-    for viewers, u in live_rooms[:15]:
-        lines.append(f"• <b>@{html.escape(u)}</b> — 👥 <b>{viewers if viewers >= 0 else '?'}</b>")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    if not names:
+        await msg.edit_text(
+            "❌ <b>Không tìm thấy phòng LIVE nào.</b>\n"
+            "→ TikTok + nguồn phụ trả 0. IP hiện tại bị chặn.",
+            parse_mode="HTML",
+        )
+        return
+    async with _lock:
+        added = 0
+        for n in names:
+            if n not in queued and n not in active:
+                candidates.append(n)
+                queued.add(n)
+                added += 1
+    await msg.edit_text(
+        f"✅ Tìm thấy <b>{len(names)}</b> phòng, thêm <b>{added}</b> vào hàng đợi.\n"
+        f"Ví dụ: {html.escape(', '.join(names[:5]))}",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_top(update, context):
@@ -919,67 +1062,16 @@ async def cmd_top(update, context):
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
-async def cmd_filters(update, context):
-    await capture_chat(update, context)
-    await update.message.reply_text(
-        "🎚️ <b>BỘ LỌC HIỆN TẠI</b>\n\n"
-        f"👥 Viewer tối đa: <b>{_max_viewers}</b>\n"
-        f"⚖️ Ratio tối thiểu: <b>{_min_ratio}</b>\n"
-        f"💎 Xu tối thiểu: <b>{_min_diamonds}</b>\n\n"
-        "Đổi bằng: /setviewer 30 · /setratio 1.5 · /setxu 10",
-        parse_mode="HTML",
-    )
-
-
 async def cmd_stop(update, context):
     global _running
     _running = False
-    await update.message.reply_text("⏸️ Đã TẮT gửi link. Bot vẫn quét phòng. Bật lại: /resume")
+    await update.message.reply_text("⏸️ Đã TẮT gửi link. Bật lại: /resume")
 
 
 async def cmd_resume(update, context):
     global _running
     _running = True
     await update.message.reply_text("▶️ Đã BẬT gửi link.")
-
-
-async def cmd_setviewer(update, context):
-    global _max_viewers
-    try:
-        val = int(context.args[0])
-        if val < 1 or val > 10000:
-            raise ValueError
-    except (IndexError, ValueError):
-        await update.message.reply_text("Dùng: /setviewer 30")
-        return
-    _max_viewers = val
-    await update.message.reply_text(f"✅ Viewer tối đa: ≤ {val}")
-
-
-async def cmd_setratio(update, context):
-    global _min_ratio
-    try:
-        val = float(context.args[0])
-        if val < 0 or val > 100:
-            raise ValueError
-    except (IndexError, ValueError):
-        await update.message.reply_text("Dùng: /setratio 1.5")
-        return
-    _min_ratio = val
-    await update.message.reply_text(f"✅ Ratio tối thiểu: ≥ {val}")
-
-
-async def cmd_setxu(update, context):
-    global _min_diamonds
-    try:
-        val = int(context.args[0])
-        if val < 0 or val > 100000:
-            raise ValueError
-    except (IndexError, ValueError):
-        await update.message.reply_text("Dùng: /setxu 10")
-        return
-    _min_diamonds = val
-    await update.message.reply_text(f"✅ Xu tối thiểu: ≥ {val}")
 
 
 async def cb_refresh(update, context):
@@ -1017,16 +1109,17 @@ async def post_init(app):
     load_chat_id()
     await validate_token(app)
     log.info(
-        "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs chat=%s",
-        MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, _chat["id"] or "chưa có",
+        "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs fast=%d chat=%s",
+        MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, FAST_VIEWER, _chat["id"] or "chưa có",
     )
     spawn(discovery_loop(app))
     spawn(scheduler_loop(app))
+    spawn(fast_loop(app))
     spawn(flush_loop(app))
     spawn(status_loop(app))
     spawn(state_loop(app))
     if not _chat["id"]:
-        log.info("Chưa có nhóm. Gõ /start trong nhóm để bot nhận nhóm.")
+        log.info("Chưa có nhóm. Gõ /start trong nhóm.")
 
 
 async def post_shutdown(app):
@@ -1050,17 +1143,11 @@ def main():
     )
     app.add_handler(ChatMemberHandler(capture_chat, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("live", cmd_live))
+    app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("top", cmd_top))
-    app.add_handler(CommandHandler("filters", cmd_filters))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CommandHandler("setviewer", cmd_setviewer))
-    app.add_handler(CommandHandler("setratio", cmd_setratio))
-    app.add_handler(CommandHandler("setxu", cmd_setxu))
     app.add_handler(CallbackQueryHandler(cb_refresh, pattern=r"^refresh:"))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, capture_chat), group=-1)
     app.add_error_handler(on_error)
