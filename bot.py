@@ -14,9 +14,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
+from aiohttp import web
 from bs4 import BeautifulSoup
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, Conflict, RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -51,8 +52,8 @@ except Exception:
     pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-for noisy in ("httpx", "telegram", "TikTokLive", "websockets"):
-    logging.getLogger(noisy).setLevel(logging.WARNING)
+for _n in ("httpx", "telegram", "TikTokLive", "websockets", "aiohttp.access"):
+    logging.getLogger(_n).setLevel(logging.WARNING)
 log = logging.getLogger("ruongxu")
 
 
@@ -70,19 +71,49 @@ def env_float(name, default):
         return default
 
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
-ENV_CHAT = env_int("TELEGRAM_CHAT_ID", 0)
-MAX_ROOMS = env_int("MAX_ROOMS", 100)
+MASTER_TOKEN_FALLBACK = "9069490408:AAHSA3-AOjDH2CvlLBxAVvivaRBc5QTbE1I"
+WORKER_TOKEN_PREFIX = "9158743816:"
+
+TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+if not TOKEN:
+    _role_hint = (os.getenv("BOT_ROLE") or "").strip().lower()
+    TOKEN = MASTER_TOKEN_FALLBACK if _role_hint != "worker" else ""
+
+_role_env = (os.getenv("BOT_ROLE") or "").strip().lower()
+if _role_env in ("master", "worker"):
+    BOT_ROLE = _role_env
+elif TOKEN.startswith(WORKER_TOKEN_PREFIX):
+    BOT_ROLE = "worker"
+else:
+    BOT_ROLE = "master"
+BOT_NAME = (os.getenv("BOT_NAME") or ("bot2" if BOT_ROLE == "worker" else "bot1")).strip()
+
+_DEFAULT_MIN_VIEWERS = 31 if BOT_ROLE == "worker" else 0
+_DEFAULT_MAX_VIEWERS = 500 if BOT_ROLE == "worker" else 30
+
+ENV_CHAT = env_int("TELEGRAM_CHAT_ID", -1005791962420)
+PORT = int(os.getenv("PORT", "7860"))
+WEBHOOK_BASE = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+if not WEBHOOK_BASE:
+    _host = (os.getenv("SPACE_HOST") or "").strip()
+    if _host:
+        WEBHOOK_BASE = f"https://{_host}"
+
+MAX_ROOMS = env_int("MAX_ROOMS", 100 if BOT_ROLE == "master" else 80)
 PROBE = env_float("PROBE_SECONDS", 30)
 LIFETIME = env_float("ROOM_LIFETIME", 900)
-DISCOVERY_INTERVAL = env_int("DISCOVERY_INTERVAL", 12)
-BATCH_SECONDS = env_float("BATCH_SECONDS", 3)
-TOP_PER_BATCH = env_int("TOP_PER_BATCH", 5)
-MAX_VIEWERS = env_int("MAX_VIEWERS", 120)
-MIN_RATIO = env_float("MIN_RATIO", 1.0)
+DISCOVERY_INTERVAL = env_int("DISCOVERY_INTERVAL", 10 if BOT_ROLE == "master" else 12)
+LINK_SEND_INTERVAL = env_float("LINK_SEND_INTERVAL", 2.0)
+SEND_OFFSET = env_float("SEND_OFFSET", 1.0 if BOT_ROLE == "worker" else 0.0)
+MAX_VIEWERS = env_int("MAX_VIEWERS", _DEFAULT_MAX_VIEWERS)
+MIN_VIEWERS = env_int("MIN_VIEWERS", _DEFAULT_MIN_VIEWERS)
+OVERFLOW_AFTER = env_float("OVERFLOW_AFTER", 45.0)
+OVERFLOW_EXTRA = env_int("OVERFLOW_EXTRA", 30)
+MIN_RATIO = env_float("MIN_RATIO", 0.0)
 MIN_DIAMONDS = env_int("MIN_DIAMONDS", 1)
 DEFAULT_OPEN = env_int("DEFAULT_OPEN_SECONDS", 900)
 COUNTDOWN_TICK = env_float("COUNTDOWN_TICK", 1.0)
+COUNTDOWN_NORMAL_INTERVAL = env_float("COUNTDOWN_NORMAL_INTERVAL", 10.0)
 URGENT_SECONDS = env_int("URGENT_SECONDS", 60)
 ALERT_AT = [30, 15, 5]
 FAST_VIEWER = env_int("FAST_VIEWER", 10)
@@ -111,10 +142,15 @@ _discovery_wake = asyncio.Event()
 _chat = {"id": ENV_CHAT, "started": False}
 _last_discovery_stats = {}
 _logged_sources_once = False
+_last_conflict_log = 0.0
+_post_init_done = False
+_last_send_time = time.time()
 
 REGIONS = [
     "", "vn", "us", "id", "ph", "th", "my", "br", "mx", "tr",
     "kr", "jp", "tw", "hk", "sg", "kh", "la", "mm", "in", "ar",
+    "gb", "de", "fr", "es", "it", "ru", "pl", "sa", "ae", "eg",
+    "ng", "za", "au", "ca",
 ]
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -128,6 +164,7 @@ IMPERSONATE_POOL = [
 ]
 _local = threading.local()
 _cffi_logged = False
+_mention_re = re.compile(r"@([A-Za-z0-9_]+)")
 
 
 def spawn(coro):
@@ -147,6 +184,21 @@ def spawn(coro):
 
     task.add_done_callback(_done)
     return task
+
+
+def _should_respond(update, context):
+    msg = update.message
+    if not msg:
+        return False
+    text = (msg.text or "").lower()
+    bot_username = (context.bot.username or "").lower()
+    m = _mention_re.search(text)
+    mention = m.group(1).lower() if m else None
+    if mention is None:
+        return BOT_ROLE == "master"
+    if bot_username and mention == bot_username:
+        return True
+    return False
 
 
 def eid_key(eid):
@@ -197,16 +249,18 @@ def room_viewers(client):
 
 
 def load_chat_id():
-    if _chat["id"]:
-        return
     if CHAT_FILE.exists():
         try:
             val = int(CHAT_FILE.read_text(encoding="utf-8").strip())
             if val:
                 _chat["id"] = val
-                log.info("restored chat_id %s", val)
+                log.info("[%s] restored chat_id %s", BOT_NAME, val)
+                return
         except Exception:
             pass
+    if ENV_CHAT:
+        _chat["id"] = ENV_CHAT
+        log.info("[%s] chat_id from env/default: %s", BOT_NAME, ENV_CHAT)
 
 
 def save_chat_id():
@@ -224,7 +278,7 @@ def load_state():
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             seen_envelopes.update(data.get("seen", []))
-            log.info("restored %d seen envelopes", len(seen_envelopes))
+            log.info("[%s] restored %d seen envelopes", BOT_NAME, len(seen_envelopes))
         except Exception:
             log.exception("load_state")
 
@@ -240,25 +294,28 @@ def save_state():
 
 
 def check_token(token):
+    if not token:
+        return False
     try:
         r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
         data = r.json()
         if not data.get("ok"):
-            log.error("getMe rejected: token=...%s status=%s body=%s", token[-6:], r.status_code, r.text[:200])
+            log.error("[%s] getMe rejected: token=...%s status=%s body=%s",
+                      BOT_NAME, token[-6:], r.status_code, r.text[:200])
             return False
-        log.info("getMe ok: @%s", (data.get("result") or {}).get("username"))
+        log.info("[%s] getMe ok: @%s", BOT_NAME, (data.get("result") or {}).get("username"))
         return True
     except Exception as exc:
-        log.error("getMe network error token=...%s: %r", token[-6:], exc)
+        log.error("[%s] getMe network error token=...%s: %r", BOT_NAME, token[-6:], exc)
         return False
 
 
 def resolve_token_sync():
     while True:
         if check_token(TOKEN):
-            log.info("token ok ...%s", TOKEN[-6:])
+            log.info("[%s] token ok ...%s", BOT_NAME, TOKEN[-6:])
             return TOKEN
-        log.error("no valid telegram token, retry in 30s")
+        log.error("[%s] no valid telegram token, retry in 30s", BOT_NAME)
         time.sleep(30)
 
 
@@ -271,11 +328,11 @@ def _make_cffi_session():
             s = cffi_requests.Session(impersonate=imp)
             if not _cffi_logged:
                 _cffi_logged = True
-                log.info("cffi session OK with impersonate=%s", imp)
+                log.info("[%s] cffi session OK impersonate=%s", BOT_NAME, imp)
             return s
         except Exception as exc:
             if not _cffi_logged:
-                log.debug("cffi impersonate=%s failed: %r", imp, exc)
+                log.debug("[%s] cffi impersonate=%s failed: %r", BOT_NAME, imp, exc)
     return None
 
 
@@ -291,7 +348,7 @@ def get_session():
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         })
         try:
-            session.get("https://www.tiktok.com/", timeout=10)
+            session.get("https://www.tiktok.com/", timeout=8)
         except Exception:
             pass
         _local.session = session
@@ -322,7 +379,7 @@ def fetch_region(region):
     url = "https://www.tiktok.com/live" + (f"?region={region}" if region else "")
     headers = {"User-Agent": random.choice(UA_POOL), "Referer": "https://www.tiktok.com/"}
     try:
-        r = session.get(url, headers=headers, timeout=12)
+        r = session.get(url, headers=headers, timeout=8)
         if r.status_code != 200:
             return set(), r.status_code
         names = parse_names(r.text)
@@ -344,6 +401,10 @@ async def fetch_tiktok_tag_live():
         "https://www.tiktok.com/tag/live",
         "https://www.tiktok.com/discover/live",
         "https://www.tiktok.com/live",
+        "https://www.tiktok.com/live?lang=vi",
+        "https://www.tiktok.com/live?lang=en",
+        "https://www.tiktok.com/live?lang=id",
+        "https://www.tiktok.com/live?lang=th",
         "https://www.tiktok.com/explore",
         "https://www.tiktok.com/foryou",
         "https://www.tiktok.com/search/live?q=live",
@@ -353,7 +414,7 @@ async def fetch_tiktok_tag_live():
         def _run():
             session = get_session()
             try:
-                r = session.get(url, headers={"User-Agent": random.choice(UA_POOL)}, timeout=12)
+                r = session.get(url, headers={"User-Agent": random.choice(UA_POOL)}, timeout=8)
                 if r.status_code != 200:
                     return set(), r.status_code
                 return parse_names(r.text), r.status_code
@@ -378,7 +439,9 @@ def fetch_livemira_free():
         "https://dichvu321.com/live/?lang=vi",
         "https://dichvu321.com/live/?lang=en",
         "https://dichvu321.com/live/?lang=es",
+        "https://dichvu321.com/live/?page=2",
         "https://dichvumxh.net/live/",
+        "https://dichvumxh.net/live/?page=2",
         "https://dichvumxh.net/",
         "https://dichvu321.com/",
     ]
@@ -386,7 +449,7 @@ def fetch_livemira_free():
     statuses = []
     for url in urls:
         try:
-            r = session.get(url, headers=headers, timeout=12)
+            r = session.get(url, headers=headers, timeout=8)
             statuses.append(r.status_code)
             if r.status_code == 200:
                 pool |= parse_names(r.text)
@@ -418,16 +481,17 @@ def fetch_livestream_api():
     pool = set()
     statuses = []
     base = "https://www.tiktok.com/api/live/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&device_type=web&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=en-US&browser_platform=Win32&browser_name=Mozilla&browser_online=true&tz_name=Asia/Ho_Chi_Minh&count=100&offset=0"
-    urls = [
-        base,
-        base + "&region=VN&priority_region=VN",
-        base + "&region=US&priority_region=US",
-        base + "&region=ID&priority_region=ID",
-        "https://www.tiktok.com/api/recommend/item_list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=30",
-    ]
+    urls = [base]
+    for region in ("VN", "US", "ID", "TH", "PH", "BR", "MX", "TR", "KR", "JP"):
+        urls.append(base + f"&region={region}&priority_region={region}")
+    for region in ("VN", "US", "ID", "TH"):
+        urls.append(base + f"&region={region}&priority_region={region}&offset=100")
+    urls.append("https://www.tiktok.com/api/recommend/item_list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&count=30")
+    urls.append("https://www.tiktok.com/api/search/live/full/?aid=1988&keyword=live&count=30&offset=0")
+    urls.append("https://www.tiktok.com/api/search/live/full/?aid=1988&keyword=tiktoklive&count=30&offset=0")
     for url in urls:
         try:
-            r = session.get(url, headers=headers, timeout=12)
+            r = session.get(url, headers=headers, timeout=8)
             statuses.append(r.status_code)
             if r.status_code == 200:
                 try:
@@ -440,7 +504,27 @@ def fetch_livestream_api():
     return pool, statuses
 
 
-async def discover_batch(limit=600, with_stats=False):
+def load_seed_file():
+    names = set()
+    path = Path("usernames.txt")
+    if path.exists():
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(line.lstrip("@"))
+        except Exception:
+            pass
+    seed = os.getenv("SEED_USERS", "")
+    if seed:
+        for user in seed.split(","):
+            user = user.strip().lstrip("@")
+            if user:
+                names.add(user)
+    return names
+
+
+async def discover_batch(limit=800, with_stats=False):
     global _logged_sources_once, _last_discovery_stats
 
     async def one_region(region):
@@ -466,12 +550,13 @@ async def discover_batch(limit=600, with_stats=False):
     pool |= tag_pool
     pool |= api_pool
     pool |= lm_pool
+    pool |= load_seed_file()
     stats["total"] = len(pool)
 
     _last_discovery_stats = stats
     if not _logged_sources_once:
         _logged_sources_once = True
-        log.info("discovery stats: %s", json.dumps(stats, ensure_ascii=False))
+        log.info("[%s] discovery stats: %s", BOT_NAME, json.dumps(stats, ensure_ascii=False))
 
     names = list(pool)
     random.shuffle(names)
@@ -564,7 +649,6 @@ async def monitor_room(username, on_event, probe, lifetime):
             if isinstance(exc, UserOfflineError):
                 return "offline"
             if exc:
-                log.debug("[%s] connect error: %r", username, exc)
                 return "error"
             try:
                 await asyncio.wait_for(found.wait(), timeout=probe)
@@ -656,8 +740,9 @@ def fmt(item):
     sender_line = ""
     if item.get("sender"):
         sender_line = f"\n🙋 Người tặng: <b>{html.escape(item['sender'])}</b>"
+    tag = f"[{BOT_NAME}] " if BOT_ROLE == "worker" else ""
     return (
-        f"🎁 <b>@{u}</b>\n"
+        f"{tag}🎁 <b>@{u}</b>\n"
         f"{emoji} Trạng thái: {cd}\n"
         f"📡 Phiên LIVE: <b>{room_live_text(u_raw)}</b>\n"
         f"👥 Viewer: <b>{v if v >= 0 else '?'}</b>\n"
@@ -738,6 +823,32 @@ async def tg_edit(bot, chat_id, message_id, text, reply_markup=None):
         return False
 
 
+def _in_viewer_range(item):
+    v = latest_viewers(item["username"], item["viewers"])
+    if v < 0:
+        return BOT_ROLE == "master"
+    if BOT_ROLE == "master":
+        if v <= MAX_VIEWERS:
+            return True
+        if time.time() - _last_send_time > OVERFLOW_AFTER and v <= MAX_VIEWERS + OVERFLOW_EXTRA:
+            return True
+        return False
+    return MIN_VIEWERS <= v <= MAX_VIEWERS
+
+
+def _eligible(item):
+    now = datetime.now()
+    if not _in_viewer_range(item):
+        return False
+    if item["ratio"] < MIN_RATIO:
+        return False
+    if item["diamonds"] < MIN_DIAMONDS:
+        return False
+    if (now - item["opens_at"]) > timedelta(minutes=15):
+        return False
+    return True
+
+
 async def on_event(item):
     key = item["eid_key"]
     async with _lock:
@@ -746,16 +857,18 @@ async def on_event(item):
         seen_envelopes.add(key)
         if len(seen_envelopes) > 10000:
             seen_envelopes.clear()
+        if not _eligible(item):
+            return
         v = latest_viewers(item["username"], item["viewers"])
         if v >= 0 and v <= FAST_VIEWER and item["diamonds"] >= FAST_DIAMONDS:
             fast_pending.append(item)
         else:
             pending.append(item)
-            if len(pending) > 500:
-                pending[:] = pending[-500:]
+            if len(pending) > 800:
+                pending[:] = pending[-800:]
     log.info(
         "[%s] rương | v=%s d=%s p=%s r=%s opens=%s left=%ss",
-        item["username"], item["viewers"], item["diamonds"], item["people"],
+        BOT_NAME, item["viewers"], item["diamonds"], item["people"],
         item["ratio"], item["opens_at"].strftime("%H:%M:%S"),
         seconds_left(item["opens_at"]),
     )
@@ -784,14 +897,19 @@ def sort_key(item):
 async def send_startup(app):
     if not _chat["id"] or _chat["started"]:
         return
+    if BOT_ROLE == "worker":
+        log.info("[%s] worker online (im lặng, không spam nhóm)", BOT_NAME)
+        _chat["started"] = True
+        return
     text = (
         "🟢 <b>Bot rương/túi đã online</b>\n"
         f"⏱️ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"⚡ <b>{MAX_ROOMS}</b> phòng song song · discovery <b>{DISCOVERY_INTERVAL}s</b> · gửi tối đa <b>{TOP_PER_BATCH}</b> link mỗi <b>{BATCH_SECONDS:.0f}s</b>\n"
-        f"🎯 Ưu tiên: viewer thấp nhất · 🔥 fast-path viewer≤<b>{FAST_VIEWER}</b> + xu≥<b>{FAST_DIAMONDS}</b>\n"
-        f"🧬 TLS: <b>{'cffi Chrome' if _HAS_CFFI else 'requests'}</b>\n"
-        f"▶️ Trạng thái: <b>{'ĐANG CHẠY' if _running else 'ĐÃ DỪNG'}</b>\n\n"
-        "Lệnh: /status · /scan · /top · /stop · /resume"
+        f"👑 Role: <b>master</b> · tất cả lệnh không có đuôi trả lời tại đây\n"
+        f"⚡ <b>{MAX_ROOMS}</b> phòng song song · discovery <b>{DISCOVERY_INTERVAL}s</b>\n"
+        f"🎯 Viewer: <b>{MIN_VIEWERS}–{MAX_VIEWERS}</b> · ⏱️ <b>{LINK_SEND_INTERVAL:.0f}s</b>/link\n"
+        f"🌐 Mode: <b>{'WEBHOOK' if WEBHOOK_BASE else 'POLLING'}</b>\n\n"
+        "Lệnh: /status · /scan · /top · /stop · /resume\n"
+        "👉 Gõ lệnh vào nhóm — <b>cả 2 bot tự chạy</b>, không cần gửi 2 lần."
     )
     try:
         await tg_send(app.bot, _chat["id"], text)
@@ -800,74 +918,56 @@ async def send_startup(app):
         log.exception("startup ping failed")
 
 
-async def fast_loop(app):
+async def link_sender_loop(app):
+    global _last_send_time
+    last_send = 0.0
+    first = True
     while True:
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.4)
         if not _running or not _chat["id"]:
             continue
+        item = None
         async with _lock:
-            if not fast_pending:
-                continue
-            fast_pending.sort(key=sort_key)
-            top = fast_pending[:3]
-            fast_pending.clear()
-        for item in top:
-            try:
-                msg = await tg_send(app.bot, _chat["id"], fmt(item), kb(item))
-                key = item["eid_key"]
-                tracked[key] = {
-                    "chat_id": _chat["id"],
-                    "message_id": msg.message_id,
-                    "item": item,
-                    "last_text": fmt(item),
-                    "last_edit": 0.0,
-                    "alerts_sent": set(),
-                    "created": time.time(),
-                }
-            except Exception:
-                log.exception("fast send failed")
-
-
-async def flush_loop(app):
-    while True:
-        await asyncio.sleep(BATCH_SECONDS)
-        if not _running or not _chat["id"]:
+            if fast_pending:
+                fast_pending[:] = [i for i in fast_pending if _eligible(i)]
+                if fast_pending:
+                    fast_pending.sort(key=sort_key)
+                    item = fast_pending.pop(0)
+            if item is None and pending:
+                pending[:] = [i for i in pending if _eligible(i)]
+                if pending:
+                    pending.sort(key=sort_key)
+                    item = pending.pop(0)
+        if item is None:
             continue
-        async with _lock:
-            if not pending:
-                continue
-            now = datetime.now()
-            filtered = [
-                item for item in pending
-                if (latest_viewers(item["username"], item["viewers"]) < 0
-                    or latest_viewers(item["username"], item["viewers"]) <= MAX_VIEWERS)
-                and item["ratio"] >= MIN_RATIO
-                and item["diamonds"] >= MIN_DIAMONDS
-                and (now - item["opens_at"]) < timedelta(minutes=15)
-            ]
-            pending.clear()
-            if not filtered:
-                continue
-            filtered.sort(key=sort_key)
-            top = filtered[:TOP_PER_BATCH]
-        for item in top:
-            try:
-                msg = await tg_send(app.bot, _chat["id"], fmt(item), kb(item))
-                key = item["eid_key"]
-                tracked[key] = {
-                    "chat_id": _chat["id"],
-                    "message_id": msg.message_id,
-                    "item": item,
-                    "last_text": fmt(item),
-                    "last_edit": 0.0,
-                    "alerts_sent": set(),
-                    "created": time.time(),
-                }
-                if len(tracked) > 500:
-                    for old_key in list(tracked.keys())[:100]:
-                        tracked.pop(old_key, None)
-            except Exception:
-                log.exception("gửi Telegram thất bại")
+        now = time.time()
+        if first and SEND_OFFSET > 0:
+            wait = SEND_OFFSET - (now - last_send)
+            if wait > 0:
+                await asyncio.sleep(wait)
+        wait = LINK_SEND_INTERVAL - (time.time() - last_send)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            msg = await tg_send(app.bot, _chat["id"], fmt(item), kb(item))
+            last_send = time.time()
+            _last_send_time = last_send
+            first = False
+            key = item["eid_key"]
+            tracked[key] = {
+                "chat_id": _chat["id"],
+                "message_id": msg.message_id,
+                "item": item,
+                "last_text": fmt(item),
+                "last_edit": 0.0,
+                "alerts_sent": set(),
+                "created": time.time(),
+            }
+            if len(tracked) > 300:
+                for old_key in list(tracked.keys())[:50]:
+                    tracked.pop(old_key, None)
+        except Exception:
+            log.exception("gửi link thất bại")
 
 
 async def status_loop(app):
@@ -875,8 +975,15 @@ async def status_loop(app):
         await asyncio.sleep(COUNTDOWN_TICK)
         if not tracked:
             continue
-        keys = sorted(tracked.keys(), key=lambda k: tracked[k]["item"]["opens_at"])
+        keys = sorted(
+            tracked.keys(),
+            key=lambda k: (0 if seconds_left(tracked[k]["item"]["opens_at"]) <= URGENT_SECONDS else 1,
+                           tracked[k]["item"]["opens_at"]),
+        )
+        edits = 0
         for key in keys:
+            if edits >= 12:
+                break
             info = tracked.get(key)
             if not info:
                 continue
@@ -886,7 +993,7 @@ async def status_loop(app):
             expired = emoji == "🔴"
             urgent = 0 < left <= URGENT_SECONDS
             now = time.time()
-            min_gap = 0.9 if urgent else 4.0
+            min_gap = 1.0 if urgent else COUNTDOWN_NORMAL_INTERVAL
             if not expired and now - info.get("last_edit", 0) < min_gap:
                 continue
             text = fmt(item)
@@ -897,6 +1004,7 @@ async def status_loop(app):
                 if ok:
                     info["last_text"] = text
                     info["last_edit"] = time.time()
+                    edits += 1
             except Exception as exc:
                 low = str(exc).lower()
                 if "not found" in low or "can't be edited" in low or "message_id_invalid" in low:
@@ -915,7 +1023,7 @@ async def status_loop(app):
                     pass
             if expired:
                 tracked.pop(key, None)
-                log.info("[%s] envelope expired", item["username"])
+                log.info("[%s] envelope expired", BOT_NAME, item["username"])
             elif time.time() - info.get("created", 0) > 7200:
                 tracked.pop(key, None)
 
@@ -931,15 +1039,16 @@ async def discovery_loop(app):
                 pass
             continue
         try:
-            names = await discover_batch(limit=600)
+            names = await discover_batch(limit=800)
             if names:
                 last_success = time.time()
-                log.info("discovery: %d candidates", len(names))
+                log.info("[%s] discovery: %d candidates", BOT_NAME, len(names))
             else:
-                log.warning("discovery: 0 candidates | stats=%s", json.dumps(_last_discovery_stats, ensure_ascii=False))
+                log.warning("[%s] discovery: 0 candidates | stats=%s",
+                            BOT_NAME, json.dumps(_last_discovery_stats, ensure_ascii=False))
             async with _lock:
                 hot = sorted(room_hits.items(), key=lambda x: -x[1])
-                for h_user, _ in hot[:30]:
+                for h_user, _ in hot[:40]:
                     if h_user not in queued and h_user not in active:
                         candidates.append(h_user)
                         queued.add(h_user)
@@ -947,15 +1056,15 @@ async def discovery_loop(app):
                     if name not in queued and name not in active:
                         candidates.append(name)
                         queued.add(name)
-                while len(candidates) > 1000:
+                while len(candidates) > 1500:
                     old = candidates.popleft()
                     queued.discard(old)
         except Exception:
-            log.exception("discovery lỗi")
+            log.exception("[%s] discovery lỗi", BOT_NAME)
         if time.time() - last_success > 600:
-            log.warning("discovery 10 phút không có kết quả")
+            log.warning("[%s] discovery 10 phút không có kết quả", BOT_NAME)
         try:
-            await asyncio.wait_for(_discovery_wake.wait(), timeout=DISCOVERY_INTERVAL + random.randint(0, 3))
+            await asyncio.wait_for(_discovery_wake.wait(), timeout=DISCOVERY_INTERVAL + random.randint(0, 2))
             _discovery_wake.clear()
         except asyncio.TimeoutError:
             pass
@@ -964,12 +1073,12 @@ async def discovery_loop(app):
 async def worker_runner(username):
     try:
         reason = await monitor_room(username, on_event, probe=PROBE, lifetime=LIFETIME)
-        log.info("[%s] done: %s", username, reason)
+        log.info("[%s] [%s] done: %s", BOT_NAME, username, reason)
     except asyncio.CancelledError:
-        log.info("[%s] cancelled", username)
+        log.info("[%s] [%s] cancelled", BOT_NAME, username)
         raise
     except Exception:
-        log.exception("[%s] worker crash", username)
+        log.exception("[%s] [%s] worker crash", BOT_NAME, username)
     finally:
         async with _lock:
             active.pop(username, None)
@@ -983,7 +1092,7 @@ async def scheduler_loop(app):
             continue
         started = 0
         async with _lock:
-            while len(active) < MAX_ROOMS and candidates and started < 8:
+            while len(active) < MAX_ROOMS and candidates and started < 10:
                 username = candidates.popleft()
                 queued.discard(username)
                 if username in active:
@@ -1012,6 +1121,40 @@ async def state_loop(app):
                 room_hits.pop(username, None)
 
 
+async def webhook_keeper(app, url):
+    while True:
+        await asyncio.sleep(90)
+        try:
+            info = await app.bot.get_webhook_info()
+            if (info.url or "") != url:
+                await app.bot.set_webhook(
+                    url=url,
+                    allowed_updates=["message", "callback_query", "my_chat_member"],
+                    drop_pending_updates=False,
+                )
+                log.info("[%s] webhook restored to %s", BOT_NAME, url)
+        except Exception as exc:
+            log.debug("[%s] webhook keeper: %r", BOT_NAME, exc)
+
+
+async def wake_on_activity(update: Update, context):
+    global _running
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    user = update.effective_user
+    if user and user.is_bot:
+        return
+    msg = update.message
+    text = (msg.text or "").strip().lower() if msg else ""
+    if text.startswith("/stop"):
+        return
+    if not _running:
+        _running = True
+        log.info("[%s] woke by activity in chat %s", BOT_NAME, chat.id)
+    _wake_discovery()
+
+
 async def capture_chat(update: Update, context):
     chat = update.effective_chat
     if not chat:
@@ -1025,7 +1168,7 @@ async def capture_chat(update: Update, context):
                 _chat["id"] = 0
                 _chat["started"] = False
                 save_chat_id()
-                log.info("bot removed from chat %s", chat.id)
+                log.info("[%s] removed from chat %s", BOT_NAME, chat.id)
             return
         if chat.type not in ("group", "supergroup"):
             return
@@ -1042,17 +1185,20 @@ async def capture_chat(update: Update, context):
         _chat["id"] = chat.id
         _chat["started"] = False
         save_chat_id()
-        log.info("captured chat %s (%s)", chat.id, chat.title or chat.type)
-        try:
-            await tg_send(
-                context.bot,
-                chat.id,
-                f"✅ Đã nhận nhóm (chat_id: <code>{chat.id}</code>).\n"
-                "Lệnh: /status · /scan · /top · /stop · /resume",
-            )
-        except Exception:
-            pass
-    await send_startup(context.application)
+        log.info("[%s] captured chat %s (%s)", BOT_NAME, chat.id, chat.title or chat.type)
+        if BOT_ROLE == "master":
+            try:
+                await tg_send(
+                    context.bot,
+                    chat.id,
+                    f"✅ Đã nhận nhóm (chat_id: <code>{chat.id}</code>).\n"
+                    "Lệnh: /status · /scan · /top · /stop · /resume\n"
+                    "👉 Gõ lệnh một lần — 2 bot tự chạy cùng nhau.",
+                )
+            except Exception:
+                pass
+    if BOT_ROLE == "master":
+        await send_startup(context.application)
 
 
 async def _stop_everything():
@@ -1082,24 +1228,24 @@ async def cmd_start(update, context):
     await capture_chat(update, context)
     _running = True
     _wake_discovery()
+    if not _should_respond(update, context):
+        return
     await update.message.reply_text(
-        "🟢 <b>Bot rương/túi TikTok</b>\n\n"
-        f"▶️ Đang chạy — tự động quét liên tục + gửi link.\n"
+        f"🟢 <b>Bot {html.escape(BOT_NAME)} ({BOT_ROLE})</b>\n\n"
+        "▶️ Đang chạy — tự động quét liên tục + gửi link.\n"
+        f"🎯 Viewer: {MIN_VIEWERS}–{MAX_VIEWERS}\n"
+        f"⏱️ Gửi: 1 link / {LINK_SEND_INTERVAL:.0f}s\n"
         f"⚡ {MAX_ROOMS} phòng song song · discovery {DISCOVERY_INTERVAL}s\n"
-        f"🎯 Ưu tiên viewer thấp nhất + xu cao · fast-path viewer≤{FAST_VIEWER}\n"
-        f"🧬 TLS: {'cffi Chrome' if _HAS_CFFI else 'requests'}\n\n"
-        "Lệnh:\n"
-        "/status — trạng thái bot\n"
-        "/scan — quét ngay lập tức\n"
-        "/top — rương đang theo dõi\n"
-        "/stop — DỪNG hoàn toàn\n"
-        "/resume — CHẠY LẠI",
+        f"🌐 Mode: {'WEBHOOK' if WEBHOOK_BASE else 'POLLING'}\n\n"
+        "Lệnh: /status · /scan · /top · /stop · /resume",
         parse_mode="HTML",
     )
 
 
 async def cmd_status(update, context):
     await capture_chat(update, context)
+    if not _should_respond(update, context):
+        return
     async with _lock:
         a = len(active)
         q = len(candidates)
@@ -1109,13 +1255,15 @@ async def cmd_status(update, context):
         p = len(pending)
     online = sum(1 for st in rooms.values() if st.get("online"))
     await update.message.reply_text(
-        f"📊 <b>TRẠNG THÁI</b>\n\n"
+        f"📊 <b>TRẠNG THÁI — {html.escape(BOT_NAME)} ({BOT_ROLE})</b>\n\n"
         f"▶️ Hoạt động: <b>{'ĐANG CHẠY' if _running else 'ĐÃ DỪNG'}</b>\n"
+        f"🌐 Mode: <b>{'WEBHOOK' if WEBHOOK_BASE else 'POLLING'}</b>\n"
         f"🎛️ Đang bám: <b>{a}</b>/{MAX_ROOMS} · LIVE: <b>{online}</b>\n"
         f"📥 Hàng đợi: <b>{q}</b>\n"
         f"🎁 Đã bắt: <b>{s}</b> · Đang theo dõi: <b>{t}</b>\n"
         f"⚡ Chờ gửi: <b>{p}</b> · Fast-path: <b>{fp}</b>\n"
-        f"📈 Lọc: viewer≤<b>{MAX_VIEWERS}</b> · ratio≥<b>{MIN_RATIO}</b> · xu≥<b>{MIN_DIAMONDS}</b>",
+        f"⏱️ Nhịp gửi: <b>{LINK_SEND_INTERVAL:.1f}s</b>/link\n"
+        f"📈 Lọc: viewer <b>{MIN_VIEWERS}–{MAX_VIEWERS}</b> · ratio≥<b>{MIN_RATIO}</b> · xu≥<b>{MIN_DIAMONDS}</b>",
         parse_mode="HTML",
     )
 
@@ -1125,9 +1273,11 @@ async def cmd_scan(update, context):
     await capture_chat(update, context)
     _running = True
     _wake_discovery()
+    if not _should_respond(update, context):
+        return
     msg = await update.message.reply_text("🔍 Đang quét đa nguồn...")
     try:
-        names, stats = await discover_batch(limit=400, with_stats=True)
+        names, stats = await discover_batch(limit=600, with_stats=True)
     except Exception as exc:
         await msg.edit_text(f"❌ Discovery lỗi: {exc}")
         return
@@ -1145,7 +1295,7 @@ async def cmd_scan(update, context):
             f"📡 API live/list: <b>{stats['api']['names']}</b> phòng · status={stats['api']['status']}",
             f"🎁 Livemira/dichvumxh: <b>{stats['livemira']['names']}</b> phòng · status={stats['livemira']['status']}",
             "",
-            "→ Nếu tất cả status là 403: IP Render bị chặn hoàn toàn. Cần đổi nền tảng hoặc proxy.",
+            "→ Nếu tất cả status là 403: IP bị chặn. Cần đổi nền tảng hoặc proxy.",
         ]
         await msg.edit_text("\n".join(lines), parse_mode="HTML")
         return
@@ -1158,7 +1308,7 @@ async def cmd_scan(update, context):
                 added += 1
     await msg.edit_text(
         f"✅ <b>Đang chạy</b> — tìm thấy <b>{len(names)}</b> phòng, thêm <b>{added}</b> vào hàng đợi.\n"
-        f"🤖 Tự động quét + gửi link. Dừng bằng /stop.\n"
+        f"⏱️ Tự động gửi 1 link / {LINK_SEND_INTERVAL:.0f}s. Dừng bằng /stop.\n"
         f"Ví dụ: {html.escape(', '.join(names[:5]))}",
         parse_mode="HTML",
     )
@@ -1166,11 +1316,13 @@ async def cmd_scan(update, context):
 
 async def cmd_top(update, context):
     await capture_chat(update, context)
+    if not _should_respond(update, context):
+        return
     if not tracked:
         await update.message.reply_text("🎁 Chưa có rương nào đang theo dõi.")
         return
     rows = sorted(tracked.values(), key=lambda x: x["item"]["opens_at"])[:10]
-    lines = ["🎁 <b>RƯƠNG ĐANG THEO DÕI</b>", ""]
+    lines = [f"🎁 <b>RƯƠNG ĐANG THEO DÕI — {html.escape(BOT_NAME)}</b>", ""]
     for info in rows:
         item = info["item"]
         emoji, cd = countdown_text(item["opens_at"])
@@ -1184,10 +1336,12 @@ async def cmd_top(update, context):
 
 async def cmd_stop(update, context):
     await capture_chat(update, context)
+    if not _should_respond(update, context):
+        return
     await _stop_everything()
     await update.message.reply_text(
-        "⏹️ <b>ĐÃ DỪNG HOÀN TOÀN</b>\n"
-        "→ Discovery tắt · worker cancel · hàng đợi xoá sạch · không gửi link nữa.\n"
+        f"⏹️ <b>ĐÃ DỪNG — {html.escape(BOT_NAME)}</b>\n"
+        "→ Worker cancel · hàng đợi xoá · không gửi link nữa.\n"
         "Bật lại bằng /resume hoặc /start.",
         parse_mode="HTML",
     )
@@ -1198,9 +1352,11 @@ async def cmd_resume(update, context):
     await capture_chat(update, context)
     _running = True
     _wake_discovery()
+    if not _should_respond(update, context):
+        return
     await update.message.reply_text(
-        "▶️ <b>ĐANG CHẠY LẠI</b>\n"
-        "→ Discovery quét ngay · worker bám phòng · tự động gửi link.\n"
+        f"▶️ <b>ĐANG CHẠY LẠI — {html.escape(BOT_NAME)}</b>\n"
+        f"→ Discovery quét ngay · gửi 1 link / {LINK_SEND_INTERVAL:.0f}s.\n"
         "Dừng bằng /stop.",
         parse_mode="HTML",
     )
@@ -1226,54 +1382,83 @@ async def cb_refresh(update, context):
 async def validate_token(app):
     try:
         me = await app.bot.get_me()
-        log.info("token ok @%s", me.username)
+        log.info("[%s] token ok @%s", BOT_NAME, me.username)
     except Exception as exc:
         log.error("TOKEN lỗi: %s", exc)
         raise SystemExit("TOKEN Telegram không hợp lệ")
 
 
 async def on_error(update, context):
-    log.error("handler error: %s", context.error)
+    global _last_conflict_log
+    err = context.error
+    if isinstance(err, Conflict):
+        now = time.time()
+        if now - _last_conflict_log > 30:
+            _last_conflict_log = now
+            log.warning("[%s] polling conflict (bỏ qua): %s", BOT_NAME, err)
+        return
+    log.error("handler error: %s", err)
 
 
 async def post_init(app):
+    global _post_init_done
+    if _post_init_done:
+        return
+    _post_init_done = True
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=24, thread_name_prefix="disc"))
+    except Exception:
+        pass
     load_state()
     load_chat_id()
     await validate_token(app)
+    if not WEBHOOK_BASE:
+        try:
+            await app.bot.delete_webhook(drop_pending_updates=False)
+        except Exception:
+            pass
     log.info(
-        "box online | rooms=%d probe=%ss lifetime=%ss tick=%.1fs fast=%d cffi=%s chat=%s",
-        MAX_ROOMS, PROBE, LIFETIME, COUNTDOWN_TICK, FAST_VIEWER, _HAS_CFFI, _chat["id"] or "chưa có",
+        "[%s/%s] box online | mode=%s rooms=%d viewer=%d-%d link_interval=%.1fs offset=%.1fs cffi=%s chat=%s",
+        BOT_NAME, BOT_ROLE,
+        "webhook" if WEBHOOK_BASE else "polling",
+        MAX_ROOMS, MIN_VIEWERS, MAX_VIEWERS, LINK_SEND_INTERVAL, SEND_OFFSET, _HAS_CFFI,
+        _chat["id"] or "chưa có",
     )
     spawn(discovery_loop(app))
     spawn(scheduler_loop(app))
-    spawn(fast_loop(app))
-    spawn(flush_loop(app))
+    spawn(link_sender_loop(app))
     spawn(status_loop(app))
     spawn(state_loop(app))
+    if WEBHOOK_BASE:
+        spawn(webhook_keeper(app, f"{WEBHOOK_BASE}/telegram"))
+    if _chat["id"] and BOT_ROLE == "master":
+        await send_startup(app)
     if not _chat["id"]:
-        log.info("Chưa có nhóm. Gõ /start trong nhóm.")
+        log.info("[%s] chưa có nhóm. Gõ /start trong nhóm.", BOT_NAME)
 
 
 async def post_shutdown(app):
     save_state()
-    log.info("shutdown saved state")
+    log.info("[%s] shutdown saved state", BOT_NAME)
 
 
-def main():
-    token = resolve_token_sync()
-    try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    except Exception:
-        pass
+def build_app(token):
     app = (
         Application.builder()
         .token(token)
+        .concurrent_updates(True)
+        .connect_timeout(15)
+        .read_timeout(30)
+        .write_timeout(30)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
     )
     app.add_handler(ChatMemberHandler(capture_chat, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ALL, wake_on_activity), group=-2)
+    app.add_handler(MessageHandler(filters.ALL, capture_chat), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("scan", cmd_scan))
@@ -1281,8 +1466,66 @@ def main():
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CallbackQueryHandler(cb_refresh, pattern=r"^refresh:"))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, capture_chat), group=-1)
     app.add_error_handler(on_error)
+    return app
+
+
+async def run_webhook_mode(token):
+    app = build_app(token)
+    await app.initialize()
+    await app.start()
+
+    async def ok(_request):
+        return web.Response(text="ok")
+
+    async def telegram_webhook(request):
+        try:
+            data = await request.json()
+            update = Update.de_json(data, app.bot)
+            if update is not None:
+                asyncio.create_task(app.process_update(update))
+        except Exception:
+            log.exception("webhook parse error")
+        return web.Response(text="ok")
+
+    server = web.Application()
+    server.router.add_get("/", ok)
+    server.router.add_get("/health", ok)
+    server.router.add_post("/telegram", telegram_webhook)
+    runner = web.AppRunner(server)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    log.info("[%s] webhook server listening on %s", BOT_NAME, PORT)
+
+    webhook_url = f"{WEBHOOK_BASE}/telegram"
+    for attempt in range(5):
+        try:
+            await app.bot.set_webhook(
+                url=webhook_url,
+                allowed_updates=["message", "callback_query", "my_chat_member"],
+                drop_pending_updates=False,
+            )
+            log.info("[%s] webhook set to %s", BOT_NAME, webhook_url)
+            break
+        except Exception as exc:
+            log.error("[%s] set_webhook failed (attempt %d): %r", BOT_NAME, attempt + 1, exc)
+            await asyncio.sleep(5)
+
+    await asyncio.Event().wait()
+
+
+def main():
+    token = resolve_token_sync()
+    if WEBHOOK_BASE:
+        asyncio.run(run_webhook_mode(token))
+        return
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    except Exception:
+        pass
+    app = build_app(token)
     app.run_polling(
         allowed_updates=["message", "callback_query", "my_chat_member"],
         drop_pending_updates=False,
